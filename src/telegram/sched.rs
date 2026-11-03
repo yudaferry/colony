@@ -10,6 +10,7 @@ use super::split::{TG_LIMIT, tail_fit};
 use crate::ctx::Ctx;
 use crate::backend::{Kind, PaneRef};
 use crate::envelope;
+use crate::state::names::{NAMES_FILE, Names};
 use crate::state::schedule::{Job, JobKind, JobOrigin, SCHEDULE_FILE, SCHEDULE_MODE, Schedule};
 use crate::state::telegram::{TELEGRAM_FILE, TelegramConfig};
 use crate::time::{wib, wib_secs};
@@ -122,9 +123,18 @@ fn notice(ctx: &Ctx, api: &dyn TelegramApi, locked: Option<i64>, job: &Job, text
     if let Some(c) = by.filter(|c| c.origin == JobOrigin::Session) {
         if let (Some(backend), Some(pane)) = (c.backend, c.pane_id.as_deref()) {
             let b = ctx.backends.get(backend);
-            let alive = b.list_panes().is_ok_and(|ps| ps.iter().any(|p| p.pane_id == pane));
-            if alive {
-                let target = PaneRef { backend, pane_id: pane.to_string(), name: Some(c.name.clone()), kind: Kind::Claude };
+            let info = b.list_panes().ok().and_then(|ps| ps.into_iter().find(|p| p.pane_id == pane));
+            if let Some(info) = info {
+                // The creator's agent kind (registered, else detected); Claude Code when unknown.
+                let names: Names = ctx.state.read_json(NAMES_FILE).unwrap_or_default();
+                let kind = names
+                    .name_of_pane(backend, pane)
+                    .and_then(|n| names.get(n))
+                    .map(|e| e.kind.clone())
+                    .filter(Kind::is_agent)
+                    .or_else(|| crate::agents::detect_pane(crate::agents::registry(), b, &info).map(Kind::Agent))
+                    .unwrap_or_else(Kind::claude);
+                let target = PaneRef { backend, pane_id: pane.to_string(), name: Some(c.name.clone()), kind };
                 if b.send(&target, &envelope::laptop(Some(SCHEDULER_NAME), None, text)).is_ok() {
                     return;
                 }
@@ -393,7 +403,7 @@ mod tests {
 
     fn session(h: &Harness, name: &str, pane: &str, st: AgentState) {
         h.backends.herdr.add_pane(pane, Some(("claude", st)));
-        h.add_name(name, BackendKind::Herdr, pane, Kind::Claude);
+        h.add_name(name, BackendKind::Herdr, pane, Kind::claude());
     }
 
     fn add_msg(h: &Harness, id: &str) {

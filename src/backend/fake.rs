@@ -2,6 +2,7 @@
 //! such as `send <pane> <text>`.
 
 use super::{AgentState, Backend, BackendError, BackendKind, Direction, PaneInfo, PaneRef};
+use crate::agents::{Profile, StartOpts};
 use anyhow::{Result, anyhow};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -14,6 +15,8 @@ pub struct FakeBackend {
     pub log: RefCell<Vec<String>>,
     pub fail_list: Cell<bool>,
     pub fail_send: Cell<bool>,
+    /// Makes `name_agent` fail (e.g. name taken).
+    pub fail_name: Cell<bool>,
     /// Makes `wait` fail as if the timeout expired.
     pub fail_wait: Cell<bool>,
     pub current: RefCell<String>,
@@ -23,6 +26,10 @@ pub struct FakeBackend {
     pub commands: RefCell<HashMap<String, String>>,
     /// Panes whose screen `screen_is_claude` reports as Claude.
     pub claude_screens: RefCell<Vec<String>>,
+    /// Screen text per pane, returned by `screen` (a pane in `claude_screens` shows Claude).
+    pub screens: RefCell<HashMap<String, String>>,
+    /// Process names per pane, returned by `pane_processes`.
+    pub procs: RefCell<HashMap<String, Vec<String>>>,
     /// Claude PIDs per pane, returned by `claude_pids`.
     pub pids: RefCell<HashMap<String, Vec<u32>>>,
     /// Makes `close` fail with this message.
@@ -45,11 +52,14 @@ impl FakeBackend {
             log: RefCell::new(Vec::new()),
             fail_list: Cell::new(false),
             fail_send: Cell::new(false),
+            fail_name: Cell::new(false),
             fail_wait: Cell::new(false),
             current: RefCell::new(current.to_string()),
             read_text: RefCell::new(String::new()),
             commands: RefCell::new(HashMap::new()),
             claude_screens: RefCell::new(Vec::new()),
+            screens: RefCell::new(HashMap::new()),
+            procs: RefCell::new(HashMap::new()),
             pids: RefCell::new(HashMap::new()),
             close_error: RefCell::new(None),
             next_id: Cell::new(100),
@@ -80,9 +90,14 @@ impl FakeBackend {
 
     /// A herdr-style Claude pane (agent `claude`) with a terminal title.
     pub fn add_claude(&self, pane_id: &str, state: AgentState, title: Option<&str>) {
+        self.add_agent(pane_id, "claude", state, title);
+    }
+
+    /// A herdr-style agent pane (herdr agent kind `agent`) with a terminal title.
+    pub fn add_agent(&self, pane_id: &str, agent: &str, state: AgentState, title: Option<&str>) {
         self.panes.borrow_mut().push(PaneInfo {
             pane_id: pane_id.to_string(),
-            agent: Some(("claude".to_string(), state)),
+            agent: Some((agent.to_string(), state)),
             title: title.map(str::to_string),
             ..Default::default()
         });
@@ -158,11 +173,16 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
-    fn start_claude(&self, pane: &str, name: &str, bypass: bool) -> Result<()> {
-        self.record(format!("start_claude {pane} {name} bypass={bypass}"));
+    /// Records `start_<profile> <pane> <name> bypass=<b>[ model=<m>]`.
+    fn start_agent(&self, pane: &str, name: &str, profile: &Profile, opts: &StartOpts) -> Result<()> {
+        let model = opts.model.as_deref().map(|m| format!(" model={m}")).unwrap_or_default();
+        let extra =
+            if opts.extra.is_empty() { String::new() } else { format!(" extra={}", opts.extra.join(" ")) };
+        self.record(format!("start_{} {pane} {name} bypass={}{model}{extra}", profile.name, opts.bypass));
+        let kind = profile.herdr_kinds.first().cloned().unwrap_or_else(|| profile.name.clone());
         for p in self.panes.borrow_mut().iter_mut() {
             if p.pane_id == pane {
-                p.agent = Some(("claude".to_string(), AgentState::Idle));
+                p.agent = Some((kind.clone(), AgentState::Idle));
             }
         }
         Ok(())
@@ -170,6 +190,9 @@ impl Backend for FakeBackend {
 
     fn name_agent(&self, pane: &str, name: &str) -> Result<()> {
         self.record(format!("name {pane} {name}"));
+        if self.fail_name.get() {
+            return Err(anyhow!("name taken"));
+        }
         Ok(())
     }
 
@@ -223,8 +246,15 @@ impl Backend for FakeBackend {
         Ok(self.commands.borrow().get(pane).cloned())
     }
 
-    fn screen_is_claude(&self, pane: &str) -> bool {
-        self.claude_screens.borrow().iter().any(|p| p == pane)
+    fn screen(&self, pane: &str) -> Option<String> {
+        if self.claude_screens.borrow().iter().any(|p| p == pane) {
+            return Some("? for shortcuts".to_string());
+        }
+        self.screens.borrow().get(pane).cloned()
+    }
+
+    fn pane_processes(&self, pane: &PaneInfo) -> Vec<String> {
+        self.procs.borrow().get(&pane.pane_id).cloned().unwrap_or_default()
     }
 
     fn claude_pids(&self, pane: &PaneInfo) -> Vec<u32> {

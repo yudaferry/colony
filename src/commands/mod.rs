@@ -1,11 +1,13 @@
 //! One function per CLI command; each returns the stdout text.
 
+pub mod agents;
 pub mod close;
 pub mod list;
 pub mod read;
 pub mod register;
 pub mod schedule;
 pub mod send;
+pub mod setup_agents;
 pub mod spawn;
 pub mod wait;
 
@@ -28,12 +30,8 @@ pub(crate) fn backend_str(b: BackendKind) -> &'static str {
     }
 }
 
-pub(crate) fn kind_str(k: Kind) -> &'static str {
-    match k {
-        Kind::Claude => "claude",
-        Kind::Shell => "shell",
-        Kind::Other => "other",
-    }
+pub(crate) fn kind_str(k: &Kind) -> &str {
+    k.as_str()
 }
 
 pub(crate) fn state_str(s: AgentState) -> &'static str {

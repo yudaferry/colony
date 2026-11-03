@@ -5,6 +5,7 @@ pub mod herdr;
 pub mod runner;
 pub mod tmux;
 
+use crate::agents::{Profile, StartOpts};
 use crate::ctx::Env;
 pub use crate::state::names::{BackendKind, Kind};
 use anyhow::{Result, anyhow};
@@ -73,7 +74,10 @@ pub trait Backend {
     /// Returns the new pane id.
     fn split_column(&self, lead: &str, column: &[String], cwd: Option<&Path>) -> Result<String>;
     fn run_program(&self, pane: &str, cmd: &str) -> Result<()>;
-    fn start_claude(&self, pane: &str, name: &str, bypass: bool) -> Result<()>;
+    /// Starts the agent of `profile` in `pane` (a fresh shell pane) and returns once it is
+    /// ready for input. A startup dialog (folder trust, bypass warning) is never answered:
+    /// it is an error that tells the user to accept it and register the pane.
+    fn start_agent(&self, pane: &str, name: &str, profile: &Profile, opts: &StartOpts) -> Result<()>;
     /// tmux: no-op.
     fn name_agent(&self, pane: &str, name: &str) -> Result<()>;
     /// Text plus submit.
@@ -85,16 +89,60 @@ pub trait Backend {
     fn agent_status(&self, target: &PaneRef) -> Result<Option<AgentState>>;
     /// Foreground program of the pane, for D-4 kind detection.
     fn pane_command(&self, pane: &str) -> Result<Option<String>>;
-    /// True when the pane screen shows Claude (used when the foreground program is a
-    /// shell wrapper). Backends without a screen capture answer false.
-    fn screen_is_claude(&self, _pane: &str) -> bool {
-        false
+    /// The visible screen text of the pane, for screen-marker detection (used when the
+    /// foreground program is a shell wrapper). Backends without a capture answer `None`.
+    fn screen(&self, _pane: &str) -> Option<String> {
+        None
+    }
+    /// True when the pane screen shows a ready Claude Code session.
+    fn screen_is_claude(&self, pane: &str) -> bool {
+        self.screen(pane)
+            .is_some_and(|s| crate::agents::builtin("claude").ready(&s.to_lowercase()))
+    }
+    /// Names of the processes running in the pane (basenames of the program and, for an
+    /// interpreter, of its script), for agent detection by `process_names`. Best effort.
+    fn pane_processes(&self, _pane: &PaneInfo) -> Vec<String> {
+        Vec::new()
     }
     /// PIDs of the processes in the pane that may be the Claude Code process; used to
     /// find `~/.claude/sessions/<pid>.json`. Best effort: errors and unknowns give `[]`.
     fn claude_pids(&self, _pane: &PaneInfo) -> Vec<u32> {
         Vec::new()
     }
+}
+
+/// Polls `capture` until the agent's ready screen shows. A startup dialog, or no ready
+/// screen after `polls` captures, is an error and nothing is typed into the pane.
+pub(crate) fn await_ready(
+    profile: &Profile,
+    pane: &str,
+    name: &str,
+    polls: u32,
+    pause: Duration,
+    capture: impl Fn() -> Result<String>,
+    sleep: &dyn Fn(Duration),
+) -> Result<()> {
+    let label = profile.label();
+    for i in 0..polls {
+        let low = capture()?.to_lowercase();
+        if let Some(what) = profile.dialog(&low) {
+            return Err(anyhow!(
+                "{label} in pane {pane} is waiting for you to accept the {what}; \
+                 accept it there, then run: colony register {name} {pane}"
+            ));
+        }
+        if profile.ready(&low) {
+            return Ok(());
+        }
+        if i + 1 < polls {
+            sleep(pause);
+        }
+    }
+    Err(anyhow!(
+        "{label} in pane {pane} did not show a ready screen within {}s; nothing was typed. \
+         Check the pane, then run: colony register {name} {pane}",
+        u64::from(polls) * pause.as_millis() as u64 / 1000
+    ))
 }
 
 /// True when a backend error says the pane is gone or the backend itself is not running
@@ -256,13 +304,13 @@ mod tests {
             backend: BackendKind::Herdr,
             pane_id: "w1:p1".into(),
             name: Some("a".into()),
-            kind: Kind::Claude,
+            kind: Kind::claude(),
         };
         let t = PaneRef {
             backend: BackendKind::Tmux,
             pane_id: "%1".into(),
             name: Some("b".into()),
-            kind: Kind::Claude,
+            kind: Kind::claude(),
         };
         set.get(h.backend).send(&h, "to-herdr").unwrap();
         assert_eq!(set.herdr.sends().len(), 1);

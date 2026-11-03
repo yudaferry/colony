@@ -1,5 +1,31 @@
 # Release Notes
 
+## colony 1.5.0 — 2026-11-03 (WIB, UTC+7)
+
+### New
+
+- **Any coding agent, not only Claude Code.** Agent profiles are built in for `claude`, `opencode` and `codex` (Codex is unverified), and you can add your own in `~/.colony/agents.json` — see `docs/agents.md`. Every profiled agent gets the `[COLONY MSG]` envelope, shows up in `colony list` and `/list`, works with `/use`, swipe-reply, Telegram replies and scheduled messages.
+- **`colony spawn <agent> <name> [--bypass] [--model M]`** starts any profiled agent and sends it an intro. Custom commands such as `opencode -m some/model` or `/path/to/claude --model haiku` are recognized by their first word and keep their extra flags.
+- **`colony agents`** lists the profiles and whether each tool is installed.
+- **`colony setup-agents [--agent X] [--rules]`** installs the colony skill into `~/.agents/skills/` and each tool's skill folder. `--rules` only adds to rules files that already exist; it never creates one, because a new rules file can disable a tool's fallback to other rules.
+- **`colony telegram forward <reply-id> <target> "<message>"`** hands a phone request to another session so that session answers the phone directly. The Telegram envelope now mentions it.
+- **Closed or unset default session:** your plain text or attachment waits, and the bot shows the session buttons. Tapping one makes it the default and delivers the waiting message. Only the latest message waits, for up to 1 hour. The pinned bar changes to "none" when the default is gone.
+
+### Fixed
+
+- Messages from an unregistered agent no longer say `From: user`: the sender is its discovered name or pane id, with a reply instruction pointing back to it. Spawn intros, the Telegram reply header and scheduled-job origins use the same lookup.
+- A pane saved as `other` that is really an agent is upgraded automatically on `send` and `list`.
+- `agent_not_found` errors: herdr agents are now addressed by pane id, not by name.
+
+### Download
+
+Download `colony-1.5.0-x86_64-linux.tar.gz` (static Linux x86_64 build, with a `.sha256` file), then:
+
+```bash
+tar xzf colony-1.5.0-x86_64-linux.tar.gz
+./colony --help
+```
+
 ## colony 1.4.0 — 2026-10-30 (WIB, UTC+7)
 
 ### New

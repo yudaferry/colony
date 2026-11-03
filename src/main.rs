@@ -2,7 +2,8 @@ use anyhow::{Result, bail};
 use clap::{CommandFactory, Parser};
 use colony::backend::RealBackends;
 use colony::cli::{Cli, Cmd, SchedCmd, TgCmd};
-use colony::commands::{close, list, read, register, schedule, send, spawn, wait};
+use colony::agents::{self, Profiles};
+use colony::commands::{agents as agents_cmd, close, list, read, register, schedule, send, setup_agents, spawn, wait};
 use colony::ctx::{Ctx, ProcessEnv, SystemClock};
 use colony::state::store::StateDir;
 use colony::state::telegram::{TELEGRAM_FILE, TelegramConfig};
@@ -37,6 +38,13 @@ fn run(cli: Cli) -> Result<String> {
     let env = ProcessEnv;
     let clock = SystemClock;
     let state = StateDir::home()?;
+    // Agent profiles: built-ins plus ~/.colony/agents.json. A broken file is reported and
+    // the built-ins are used, except by `colony agents`, which shows the error.
+    match Profiles::load(state.root()) {
+        Ok(p) => agents::install(p),
+        Err(e) if matches!(cmd, Cmd::Agents) => return Err(e),
+        Err(e) => eprintln!("colony: warning: {e:#}; using the built-in agent profiles"),
+    }
     let backends = RealBackends::from_env(&env);
     let ctx = Ctx {
         state: &state,
@@ -52,6 +60,7 @@ fn run(cli: Cli) -> Result<String> {
             name,
             cwd,
             bypass,
+            model,
             direction,
         } => spawn::spawn(
             &ctx,
@@ -60,10 +69,13 @@ fn run(cli: Cli) -> Result<String> {
                 name,
                 cwd,
                 bypass,
+                model,
                 direction,
             },
         ),
         Cmd::Split => spawn::split(&ctx),
+        Cmd::Agents => agents_cmd::agents(&ctx),
+        Cmd::SetupAgents { agent, rules } => setup_agents::setup_agents(&ctx, agent.as_deref(), rules),
         Cmd::Send {
             message,
             target,
@@ -136,6 +148,7 @@ fn telegram(ctx: &Ctx, cmd: TgCmd) -> Result<String> {
             let api = http_api(&saved_token(ctx)?);
             cmds::reply_with(ctx, api.as_ref(), &reply_id, text.as_deref(), attach.as_ref())
         }
+        TgCmd::Forward { reply_id, target, message } => cmds::forward(ctx, &reply_id, &target, &message),
         TgCmd::Run => {
             saved_token(ctx)?;
             bot::run(ctx, &http_api)

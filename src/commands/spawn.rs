@@ -1,6 +1,7 @@
 //! `colony spawn` and `colony split`.
 
 use super::log;
+use crate::agents::{self, StartOpts};
 use crate::backend::{Direction, Kind, PaneRef, detect_env};
 use crate::ctx::Ctx;
 use crate::envelope;
@@ -14,6 +15,8 @@ pub struct SpawnArgs {
     pub name: Option<String>,
     pub cwd: Option<PathBuf>,
     pub bypass: bool,
+    /// Model for an agent (the profile's `model_args`).
+    pub model: Option<String>,
     /// `None` = default layout (50% right column, stacked equal); `Some` = plain split.
     pub direction: Option<Direction>,
 }
@@ -26,6 +29,7 @@ impl SpawnArgs {
             name: None,
             cwd: None,
             bypass: false,
+            model: None,
             direction: None,
         }
     }
@@ -38,10 +42,29 @@ pub fn split(ctx: &Ctx) -> Result<String> {
 pub fn spawn(ctx: &Ctx, a: &SpawnArgs) -> Result<String> {
     let backend_kind = detect_env(ctx.env)?;
     let backend = ctx.backends.get(backend_kind);
-    let is_claude = a.cmd.as_deref() == Some("claude");
+    // A command that names an agent profile (`claude`, `opencode`, ...) starts that agent.
+    // The first word may be a path (`/usr/bin/claude`) and may carry arguments
+    // (`opencode -m x`); the other words are passed on after the profile's own args.
+    let (profile, extra) = match a.cmd.as_deref().map(agents::split_words) {
+        Some(Ok(words))
+            if !words.is_empty()
+                && !words.iter().any(|w| matches!(w.as_str(), "|" | "||" | "&&" | ";" | "&" | ">" | ">>" | "<")) =>
+        {
+            match agents::registry().by_program(&words[0]) {
+                Some(p) => (Some(p), words[1..].to_vec()),
+                None => (None, Vec::new()),
+            }
+        }
+        _ => (None, Vec::new()),
+    };
     let name = a.name.as_ref().map(|n| n.to_lowercase());
-    if is_claude && name.is_none() {
-        bail!("spawn claude needs a name");
+    if let Some(p) = profile
+        && name.is_none()
+    {
+        bail!("spawn {} needs a name", p.name);
+    }
+    if a.model.is_some() && profile.is_none() {
+        bail!("--model needs an agent profile (see: colony agents)");
     }
 
     let names: Names = ctx.state.read_json(NAMES_FILE)?;
@@ -62,16 +85,9 @@ pub fn spawn(ctx: &Ctx, a: &SpawnArgs) -> Result<String> {
     }
 
     let from = backend.current_pane()?;
-    let spawner_name = names.name_of_pane(backend_kind, &from).map(str::to_string);
-    let spawner = spawner_name.clone().unwrap_or_else(|| "user".to_string());
-    // Unnamed spawner: reply to its raw pane id only when that pane is detected as
-    // Claude; a raw id to a shell would type the reply into it plus Enter.
-    // A named spawner qualifies only if registered as Claude (a named shell would run it).
-    let reply_to: Option<String> = match &spawner_name {
-        Some(n) => names.get(n).is_some_and(|e| e.kind == Kind::Claude).then(|| n.clone()),
-        None => (!from.is_empty() && super::register::is_claude_pane(backend, &from))
-            .then(|| from.clone()),
-    };
+    let me = crate::discover::caller(ctx, &names);
+    let spawner = me.as_ref().and_then(|c| c.name.clone()).unwrap_or_else(|| "user".to_string());
+    let reply_to: Option<String> = me.and_then(|c| c.reply_to);
     let new_pane = match a.direction {
         Some(d) => backend.split(&from, d, a.cwd.as_deref())?,
         None => {
@@ -89,23 +105,27 @@ pub fn spawn(ctx: &Ctx, a: &SpawnArgs) -> Result<String> {
         }
     };
 
-    let kind = match a.cmd.as_deref() {
-        None => Kind::Shell,
-        Some("claude") => {
+    let kind = match (a.cmd.as_deref(), profile) {
+        (None, _) => Kind::Shell,
+        (Some(_), Some(p)) => {
             let n = name.as_deref().unwrap_or_default();
+            let opts = StartOpts { bypass: a.bypass, model: a.model.clone(), extra };
             // An error here (e.g. the folder-trust prompt) is surfaced unchanged
             // and nothing is recorded.
-            backend.start_claude(&new_pane, n, a.bypass)?;
+            backend.start_agent(&new_pane, n, p, &opts)?;
+            // herdr kinds are named by `agent start <name>` itself; no extra rename needed.
+            let kind = Kind::agent(&p.name);
             let target = PaneRef {
                 backend: backend_kind,
                 pane_id: new_pane.clone(),
                 name: Some(n.to_string()),
-                kind: Kind::Claude,
+                kind: kind.clone(),
             };
-            backend.send(&target, &envelope::intro(n, &new_pane, &spawner, reply_to.as_deref()))?;
-            Kind::Claude
+            let intro = envelope::intro_agent(&p.tool, n, &new_pane, &spawner, reply_to.as_deref());
+            backend.send(&target, &intro)?;
+            kind
         }
-        Some(c) => {
+        (Some(c), None) => {
             backend.run_program(&new_pane, c)?;
             Kind::Other
         }
@@ -183,8 +203,9 @@ mod tests {
         assert_eq!(h.backends.herdr.log.borrow()[0], "split_column w1:p1 right 50% ");
     }
 
+    /// A named pane running a program that is not an agent profile (layout tests).
     fn named(n: &str) -> SpawnArgs {
-        args(Some("opencode"), Some(n))
+        args(Some("htop"), Some(n))
     }
 
     #[test]
@@ -256,7 +277,7 @@ mod tests {
     #[test]
     fn spawn_claude_bypass_herdr() {
         let h = Harness::herdr();
-        h.add_name("team-leader", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("team-leader", BackendKind::Herdr, "w1:p1", Kind::claude());
         let mut a = args(Some("claude"), Some("bo-server"));
         a.cwd = Some(PathBuf::from("/x"));
         a.bypass = true;
@@ -270,7 +291,7 @@ mod tests {
         );
         assert_eq!(log[2], want);
         let e = h.names().get("bo-server").unwrap().clone();
-        assert_eq!(e.kind, Kind::Claude);
+        assert_eq!(e.kind, Kind::claude());
         assert_eq!(e.pane_id, "w1:p100");
         assert_eq!(e.cwd.as_deref(), Some("/x"));
     }
@@ -303,17 +324,136 @@ mod tests {
         let log = h.backends.herdr.log.borrow().clone();
         assert_eq!(
             log[2],
-            format!("send w1:p100 {}", envelope::intro("bo", "w1:p100", "user", Some("w1:p1")))
+            format!("send w1:p100 {}", envelope::intro("bo", "w1:p100", "w1:p1", Some("w1:p1")))
         );
     }
 
     #[test]
-    fn spawn_opencode_runs_program() {
+    fn spawn_program_without_profile_runs_it() {
         let h = Harness::herdr();
-        spawn(&h.ctx(), &args(Some("opencode"), Some("oc"))).unwrap();
+        spawn(&h.ctx(), &args(Some("htop"), Some("top"))).unwrap();
         let log = h.backends.herdr.log.borrow().clone();
-        assert_eq!(log[1], "run w1:p100 opencode");
-        assert_eq!(h.names().get("oc").unwrap().kind, Kind::Other);
+        assert_eq!(log[1], "run w1:p100 htop");
+        assert_eq!(h.names().get("top").unwrap().kind, Kind::Other);
+    }
+
+    #[test]
+    fn spawn_opencode_uses_profile_with_bypass_and_model() {
+        let h = Harness::herdr();
+        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::claude());
+        let mut a = args(Some("opencode"), Some("oc"));
+        a.bypass = true;
+        a.model = Some("anthropic/claude-x".into());
+        spawn(&h.ctx(), &a).unwrap();
+        let log = h.backends.herdr.log.borrow().clone();
+        assert_eq!(log[1], "start_opencode w1:p100 oc bypass=true model=anthropic/claude-x");
+        let want = envelope::intro_agent("OpenCode", "oc", "w1:p100", "lead", Some("lead"));
+        assert_eq!(log[2], format!("send w1:p100 {want}"));
+        assert_eq!(h.names().get("oc").unwrap().kind, Kind::agent("opencode"));
+    }
+
+    #[test]
+    fn spawn_opencode_on_real_backends_builds_argv() {
+        use crate::backend::runner::sv;
+        use crate::backend::{Backend, BackendSet, FakeRunner, Herdr, Tmux};
+        struct Set(Herdr<FakeRunner>, Tmux<FakeRunner>);
+        impl BackendSet for Set {
+            fn get(&self, k: BackendKind) -> &dyn Backend {
+                match k {
+                    BackendKind::Herdr => &self.0,
+                    BackendKind::Tmux => &self.1,
+                }
+            }
+        }
+        let opts = StartOpts { bypass: true, model: Some("openai/gpt-x".into()), ..Default::default() };
+        let p = agents::builtin("opencode");
+        // herdr: native agent start with the arguments after `--`
+        let set = Set(
+            Herdr::new(FakeRunner::new(), Some("w1:p1".into())),
+            Tmux::with_sleep(FakeRunner::new(), Some("%1".into()), Box::new(|_| {})),
+        );
+        set.0.runner().push_ok("{}");
+        set.0.start_agent("w1:p9", "oc", p, &opts).unwrap();
+        assert_eq!(
+            set.0.runner().calls(),
+            vec![sv(&[
+                "herdr", "agent", "start", "oc", "--kind", "opencode", "--pane", "w1:p9", "--",
+                "--model", "openai/gpt-x", "--auto"
+            ])]
+        );
+        // tmux: wrapped command line, then the ready screen
+        set.1.runner().push_ok(""); // respawn-pane
+        set.1.runner().push_ok("opencode\n"); // pane_current_command
+        set.1.runner().push_ok("  ~/x   ctrl+p commands\n"); // capture-pane
+        set.1.start_agent("%5", "oc", p, &opts).unwrap();
+        assert_eq!(
+            set.1.runner().calls()[0],
+            sv(&["tmux", "respawn-pane", "-k", "-t", "%5", "zsh -c 'opencode --model '\\''openai/gpt-x'\\'' --auto; exec zsh'"])
+        );
+    }
+
+    #[test]
+    fn spawn_opencode_with_args_is_opencode() {
+        let h = Harness::herdr();
+        spawn(&h.ctx(), &args(Some("opencode -m deepseek/deepseek-flash"), Some("test1"))).unwrap();
+        let log = h.backends.herdr.log.borrow().clone();
+        assert_eq!(log[1], "start_opencode w1:p100 test1 bypass=false extra=-m deepseek/deepseek-flash");
+        assert!(!log.iter().any(|l| l.starts_with("run ")), "{log:?}");
+        assert!(log[2].starts_with("send w1:p100 "), "{log:?}");
+        assert_eq!(h.names().get("test1").unwrap().kind, Kind::agent("opencode"));
+    }
+
+    #[test]
+    fn spawn_absolute_claude_with_model_is_claude() {
+        let h = Harness::herdr();
+        spawn(&h.ctx(), &args(Some("/usr/bin/claude --model haiku"), Some("c1"))).unwrap();
+        let log = h.backends.herdr.log.borrow().clone();
+        assert_eq!(log[1], "start_claude w1:p100 c1 bypass=false extra=--model haiku");
+        assert_eq!(h.names().get("c1").unwrap().kind, Kind::claude());
+    }
+
+    #[test]
+    fn spawn_htop_is_other() {
+        let h = Harness::herdr();
+        spawn(&h.ctx(), &args(Some("htop"), Some("t"))).unwrap();
+        assert_eq!(h.names().get("t").unwrap().kind, Kind::Other);
+        assert!(h.backends.herdr.log.borrow().iter().any(|l| l == "run w1:p100 htop"));
+    }
+
+    #[test]
+    fn spawn_quoted_words_and_args_after_profile_args() {
+        use crate::backend::runner::sv;
+        use crate::backend::{Backend, FakeRunner, Herdr};
+        let words = agents::split_words(r#"opencode -m "a b" 'c d' e\ f"#).unwrap();
+        assert_eq!(words, ["opencode", "-m", "a b", "c d", "e f"]);
+        assert!(agents::split_words("opencode 'x").is_err());
+        let p = agents::builtin("opencode");
+        let opts = StartOpts { bypass: true, model: None, extra: vec!["-m".into(), "x y".into()] };
+        let argv: Vec<String> = p.argv("oc", &opts).into_iter().map(|w| w.text).collect();
+        assert_eq!(argv, ["opencode", "--auto", "-m", "x y"]);
+        // an explicit model flag in the command wins over --model
+        let opts = StartOpts { bypass: false, model: Some("m".into()), extra: vec!["-m".into(), "x".into()] };
+        let argv: Vec<String> = p.argv("oc", &opts).into_iter().map(|w| w.text).collect();
+        assert_eq!(argv, ["opencode", "-m", "x"]);
+        let h = Herdr::new(FakeRunner::new(), Some("w1:p1".into()));
+        h.runner().push_ok("{}");
+        h.start_agent("w1:p9", "oc", p, &StartOpts { extra: vec!["-m".into(), "x".into()], ..Default::default() })
+            .unwrap();
+        assert_eq!(
+            h.runner().calls(),
+            vec![sv(&["herdr", "agent", "start", "oc", "--kind", "opencode", "--pane", "w1:p9", "--", "-m", "x"])]
+        );
+    }
+
+    #[test]
+    fn spawn_agent_without_name_or_model_without_agent_errors() {
+        let h = Harness::herdr();
+        let msg = spawn(&h.ctx(), &args(Some("opencode"), None)).unwrap_err().to_string();
+        assert!(msg.contains("spawn opencode needs a name"), "{msg}");
+        let mut a = args(Some("htop"), Some("x"));
+        a.model = Some("m".into());
+        assert!(spawn(&h.ctx(), &a).unwrap_err().to_string().contains("--model needs an agent"));
+        assert!(h.backends.herdr.log.borrow().is_empty());
     }
 
     #[test]
@@ -328,6 +468,8 @@ mod tests {
         }
         let h = Harness::herdr();
         let set = Set(Herdr::new(FakeRunner::new(), Some("w1:p1".into())));
+        set.0.runner().push_ok(r#"{"result":{"panes":[{"pane_id":"w1:p1"}]}}"#); // caller identity: pane list
+        set.0.runner().push_ok(r#"{"result":{"agents":[]}}"#); // discovery: agents
         set.0.runner().push_ok(r#"{"result":{"agents":[]}}"#); // caller pane check
         set.0.runner().push_ok(r#"{"result":{"panes":[{"pane_id":"w1:p1"}]}}"#); // live panes
         set.0.runner().push_ok(r#"{"result":{"agents":[]}}"#);
@@ -337,7 +479,7 @@ mod tests {
         ctx.backends = &set;
         spawn(&ctx, &args(Some("zsh"), Some("t-sh"))).unwrap();
         let calls = set.0.runner().calls();
-        assert_eq!(calls[4], sv(&["herdr", "pane", "run", "w1:p9", "zsh"]));
+        assert!(calls.contains(&sv(&["herdr", "pane", "run", "w1:p9", "zsh"])), "{calls:?}");
         assert_eq!(h.names().get("t-sh").unwrap().pane_id, "w1:p9");
     }
 
@@ -352,7 +494,7 @@ mod tests {
     #[test]
     fn spawn_existing_live_name_errors() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::claude());
         let msg = spawn(&h.ctx(), &args(Some("claude"), Some("BO"))).unwrap_err().to_string();
         assert!(msg.contains("already in use"), "{msg}");
         assert!(h.backends.herdr.log.borrow().is_empty());

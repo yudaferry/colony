@@ -36,7 +36,28 @@ pub struct TelegramConfig {
     /// Text of that pinned message, to tell whether the default changed.
     #[serde(default)]
     pub pinned_text: Option<String>,
+    /// The one message waiting for the user to pick a session (default gone or unset).
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
 }
+
+/// A phone message that was not delivered because no session was available.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Waiting {
+    /// Text, or the caption of an attachment (`(no caption)` when none).
+    pub text: String,
+    /// Inbox path of the downloaded attachment, if any.
+    #[serde(default)]
+    pub attachment: Option<String>,
+    /// The original Telegram message, the one the answer will quote.
+    pub message_id: i64,
+    pub chat_id: i64,
+    /// Unix time it was stored; it expires after `WAITING_TTL_SECS`.
+    pub at: i64,
+}
+
+/// A waiting message older than this is dropped.
+pub const WAITING_TTL_SECS: i64 = 3600;
 
 impl TelegramConfig {
     /// The recorded bot PID, only if that process is alive and looks like colony.

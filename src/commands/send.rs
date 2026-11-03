@@ -1,7 +1,7 @@
 //! `colony send`. Telegram appears here only as the `Origin` envelope choice.
 
 use super::log;
-use crate::backend::{AgentState, Kind, detect_env};
+use crate::backend::{AgentState, Kind};
 use crate::cli::Origin;
 use crate::ctx::Ctx;
 use crate::envelope;
@@ -22,25 +22,20 @@ pub fn send(
 ) -> Result<String> {
     let names: Names = ctx.state.read_json(NAMES_FILE)?;
     let mut t = resolve(ctx, target, &names)?;
-    // An unnamed raw id of a Claude pane (e.g. an unregistered spawner) still gets the envelope.
-    if t.kind == Kind::Other
-        && t.name.is_none()
-        && super::register::is_claude_pane(ctx.backends.get(t.backend), &t.pane_id)
-    {
-        t.kind = Kind::Claude;
+    // An unnamed raw id of an agent pane (e.g. an unregistered spawner) still gets the envelope.
+    if t.kind == Kind::Other && t.name.is_none() {
+        let k = super::register::pane_kind(ctx.backends.get(t.backend), &t.pane_id);
+        if k.is_agent() {
+            t.kind = k;
+        }
     }
 
-    // Sender: the caller's pane, by the backend its environment shows.
-    let sender: Option<String> = detect_env(ctx.env).ok().and_then(|k| {
-        let pane = ctx.backends.get(k).current_pane().ok()?;
-        names.name_of_pane(k, &pane).map(str::to_string)
-    });
-    // Offer a reply instruction only to a Claude sender; a reply to a shell would be executed.
-    let reply_to: Option<&str> = sender
-        .as_deref()
-        .filter(|n| names.get(n).is_some_and(|e| e.kind == Kind::Claude));
+    // Sender: registered name, else discovered name; an agent sender gets a reply instruction.
+    let me = crate::discover::caller(ctx, &names);
+    let sender: Option<String> = me.as_ref().and_then(|c| c.name.clone());
+    let reply_to: Option<&str> = me.as_ref().and_then(|c| c.reply_to.as_deref());
 
-    let text = if t.kind == Kind::Claude {
+    let text = if t.kind.is_agent() {
         match from {
             Some(Origin::Telegram(id)) => envelope::telegram(id, message),
             None => envelope::laptop(sender.as_deref(), reply_to, message),
@@ -76,14 +71,56 @@ pub fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::BackendKind;
+    use crate::backend::{AgentState, BackendKind};
     use crate::commands::testutil::Harness;
 
     fn setup() -> Harness {
         let h = Harness::herdr();
-        h.add_name("team-leader", BackendKind::Herdr, "w1:p1", Kind::Claude);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("team-leader", BackendKind::Herdr, "w1:p1", Kind::claude());
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         h
+    }
+
+    #[test]
+    fn registered_other_now_opencode_gets_envelope_and_is_persisted() {
+        let h = Harness::herdr();
+        h.add_name("test1", BackendKind::Herdr, "w1:p2", Kind::Other);
+        h.backends.herdr.add_agent("w1:p2", "opencode", AgentState::Idle, None);
+        send(&h.ctx(), "hi", "test1", false, None).unwrap();
+        let want = format!("send w1:p2 {}", envelope::laptop(None, None, "hi"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+        assert_eq!(h.names().get("test1").unwrap().kind, Kind::agent("opencode"));
+    }
+
+    #[test]
+    fn redetected_entry_renames_agent_and_rename_failure_does_not_fail_send() {
+        let h = Harness::herdr();
+        h.add_name("test1", BackendKind::Herdr, "w1:p2", Kind::Other);
+        h.backends.herdr.add_agent("w1:p2", "opencode", AgentState::Idle, None);
+        h.backends.herdr.fail_name.set(true);
+        send(&h.ctx(), "hi", "test1", false, None).unwrap();
+        assert!(h.backends.herdr.log.borrow().iter().any(|l| l == "name w1:p2 test1"));
+        assert_eq!(h.backends.herdr.sends().len(), 1);
+    }
+
+    #[test]
+    fn registered_other_stays_other_when_not_an_agent() {
+        let h = Harness::herdr();
+        h.add_name("t", BackendKind::Herdr, "w1:p2", Kind::Other);
+        h.backends.herdr.add_pane("w1:p2", None);
+        send(&h.ctx(), "hi", "t", false, None).unwrap();
+        assert_eq!(h.backends.herdr.sends(), vec!["send w1:p2 hi".to_string()]);
+        assert_eq!(h.names().get("t").unwrap().kind, Kind::Other);
+    }
+
+    #[test]
+    fn claude_entry_is_never_downgraded() {
+        let h = Harness::herdr();
+        h.add_name("c", BackendKind::Herdr, "w1:p2", Kind::claude());
+        h.backends.herdr.add_pane("w1:p2", None);
+        send(&h.ctx(), "hi", "c", false, None).unwrap();
+        assert_eq!(h.names().get("c").unwrap().kind, Kind::claude());
+        assert!(h.backends.herdr.sends()[0].contains("COLONY MSG"));
     }
 
     #[test]
@@ -107,7 +144,7 @@ mod tests {
     fn named_shell_sender_gets_no_instruction() {
         let h = Harness::herdr();
         h.add_name("me", BackendKind::Herdr, "w1:p1", Kind::Shell);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         send(&h.ctx(), "hi", "bo", false, None).unwrap();
         let sends = h.backends.herdr.sends();
         assert!(sends[0].contains("From: me"), "{sends:?}");
@@ -118,11 +155,63 @@ mod tests {
     #[test]
     fn unnamed_sender_gets_from_user() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         send(&h.ctx(), "hi", "bo", false, None).unwrap();
         let sends = h.backends.herdr.sends();
         assert!(sends[0].contains("From: user"), "{sends:?}");
         assert!(!sends[0].contains("Instruction"), "{sends:?}");
+    }
+
+    #[test]
+    fn unregistered_opencode_sender_is_named_and_gets_instruction() {
+        let h = Harness::herdr();
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
+        h.backends.herdr.add_agent("w1:p1", "opencode", AgentState::Working, None);
+        send(&h.ctx(), "PONG", "bo", false, None).unwrap();
+        let want = format!("send w1:p2 {}", envelope::laptop(Some("w1:p1"), Some("w1:p1"), "PONG"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+        let s = &h.backends.herdr.sends()[0];
+        assert!(s.contains("From: w1:p1") && s.contains("Instruction"), "{s}");
+    }
+
+    #[test]
+    fn unregistered_opencode_sender_with_title_name() {
+        let h = Harness::herdr();
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
+        h.backends.herdr.add_agent("w1:p1", "opencode", AgentState::Idle, Some("OC | oc-api"));
+        send(&h.ctx(), "hi", "bo", false, None).unwrap();
+        let want = format!("send w1:p2 {}", envelope::laptop(Some("oc-api"), Some("oc-api"), "hi"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+    }
+
+    #[test]
+    fn unregistered_claude_sender_uses_rename_name() {
+        let h = Harness::herdr();
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
+        h.backends.herdr.add_claude("w1:p1", AgentState::Idle, Some("renamed"));
+        send(&h.ctx(), "hi", "bo", false, None).unwrap();
+        let want = format!("send w1:p2 {}", envelope::laptop(Some("renamed"), Some("renamed"), "hi"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+    }
+
+    #[test]
+    fn unregistered_shell_sender_gets_no_instruction() {
+        let h = Harness::herdr();
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
+        h.backends.herdr.add_pane("w1:p1", None);
+        h.backends.herdr.commands.borrow_mut().insert("w1:p1".into(), "zsh".into());
+        send(&h.ctx(), "hi", "bo", false, None).unwrap();
+        let s = &h.backends.herdr.sends()[0];
+        assert!(s.contains("From: user") && !s.contains("Instruction"), "{s}");
+    }
+
+    #[test]
+    fn unknown_pane_sender_is_user() {
+        let h = Harness::new(&[]);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
+        send(&h.ctx(), "hi", "bo", false, None).unwrap();
+        let s = &h.backends.herdr.sends()[0];
+        assert!(s.contains("From: user") && !s.contains("Instruction"), "{s}");
     }
 
     #[test]
@@ -157,7 +246,7 @@ mod tests {
     #[test]
     fn uses_stored_backend_not_env() {
         let h = setup();
-        h.add_name("tw", BackendKind::Tmux, "%1", Kind::Claude);
+        h.add_name("tw", BackendKind::Tmux, "%1", Kind::claude());
         send(&h.ctx(), "hi", "tw", false, None).unwrap();
         assert_eq!(h.backends.tmux.sends().len(), 1);
         assert!(h.backends.herdr.sends().is_empty());
@@ -174,11 +263,32 @@ mod tests {
     #[test]
     fn wait_on_tmux_is_herdr_only() {
         let h = setup();
-        h.add_name("tw", BackendKind::Tmux, "%1", Kind::Claude);
+        h.add_name("tw", BackendKind::Tmux, "%1", Kind::claude());
         let err = send(&h.ctx(), "hi", "tw", true, None).unwrap_err();
         assert_eq!(err.to_string(), "herdr only");
         // delivered before the wait failed (D-9)
         assert_eq!(h.backends.tmux.sends().len(), 1);
+    }
+
+    #[test]
+    fn opencode_target_gets_envelope_and_opencode_sender_gets_reply_instruction() {
+        let h = Harness::herdr();
+        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::agent("opencode"));
+        h.add_name("oc", BackendKind::Herdr, "w1:p2", Kind::agent("opencode"));
+        send(&h.ctx(), "hi", "oc", false, None).unwrap();
+        let want = format!("send w1:p2 {}", envelope::laptop(Some("lead"), Some("lead"), "hi"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+        let o = Origin::Telegram("k3f9qa".to_string());
+        send(&h.ctx(), "status?", "oc", false, Some(&o)).unwrap();
+        assert_eq!(h.backends.herdr.sends()[1], format!("send w1:p2 {}", envelope::telegram("k3f9qa", "status?")));
+    }
+
+    #[test]
+    fn raw_id_of_opencode_pane_gets_envelope() {
+        let h = Harness::new(&[("TMUX", "/tmp/x,1,0")]);
+        h.backends.tmux.commands.borrow_mut().insert("%9".into(), "opencode".into());
+        send(&h.ctx(), "hi", "%9", false, None).unwrap();
+        assert_eq!(h.backends.tmux.sends(), vec![format!("send %9 {}", envelope::laptop(None, None, "hi"))]);
     }
 
     #[test]

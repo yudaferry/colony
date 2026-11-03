@@ -1,7 +1,8 @@
 //! `colony register <name> [pane-id]`.
 
 use super::log;
-use crate::backend::{Kind, detect_env};
+use crate::agents;
+use crate::backend::{Backend, BackendKind, Kind, detect_env};
 use crate::ctx::Ctx;
 use crate::state::log::LogEvent;
 use crate::state::names::{Entry, NAMES_FILE, Names};
@@ -9,29 +10,60 @@ use anyhow::Result;
 
 /// D-4: kind from the pane's foreground program. herdr gives the detected agent
 /// kind (no agent = a plain shell pane); tmux gives `#{pane_current_command}`.
+#[cfg(test)]
 fn detect_kind(cmd: Option<&str>, herdr: bool) -> Kind {
-    detect_kind_with(cmd, herdr, || false)
+    detect_kind_with(cmd, herdr, Vec::new, || None)
 }
 
-/// Like `detect_kind`; when the foreground program is a shell (Claude runs under a
-/// `zsh -c` wrapper in tmux), `screen_is_claude` is asked before settling on shell.
-pub(crate) fn detect_kind_with(cmd: Option<&str>, herdr: bool, screen_is_claude: impl Fn() -> bool) -> Kind {
+/// Like `detect_kind`: an agent profile matched by herdr agent kind, program name, the
+/// pane's processes (`processes`) or, when the foreground program is a shell (an agent
+/// under a `zsh -c` wrapper in tmux), the screen markers (`screen`). Otherwise shell or other.
+pub(crate) fn detect_kind_with(
+    cmd: Option<&str>,
+    herdr: bool,
+    processes: impl FnOnce() -> Vec<String>,
+    screen: impl FnOnce() -> Option<String>,
+) -> Kind {
+    let backend = if herdr { BackendKind::Herdr } else { BackendKind::Tmux };
+    if let Some(a) = agents::detect(agents::registry(), backend, cmd, processes, screen) {
+        return Kind::Agent(a);
+    }
     match cmd {
         None if herdr => Kind::Shell,
         None => Kind::Other,
         Some(c) => match c.trim().trim_start_matches('-') {
-            "claude" => Kind::Claude,
-            "zsh" | "bash" | "sh" if screen_is_claude() => Kind::Claude,
             "zsh" | "bash" | "sh" => Kind::Shell,
             _ => Kind::Other,
         },
     }
 }
 
-/// True when the pane's foreground program is detected as Claude (same rule as `register`).
-pub fn is_claude_pane(backend: &dyn crate::backend::Backend, pane: &str) -> bool {
+/// Kind of `pane` on `backend` (same rule as `register`).
+pub fn pane_kind(backend: &dyn Backend, pane: &str) -> Kind {
     let cmd = backend.pane_command(pane).unwrap_or(None);
-    detect_kind_with(cmd.as_deref(), true, || backend.screen_is_claude(pane)) == Kind::Claude
+    detect_kind_with(
+        cmd.as_deref(),
+        backend.kind() == BackendKind::Herdr,
+        || {
+            backend
+                .list_panes()
+                .ok()
+                .and_then(|ps| ps.into_iter().find(|p| p.pane_id == pane))
+                .map(|p| backend.pane_processes(&p))
+                .unwrap_or_default()
+        },
+        || backend.screen(pane),
+    )
+}
+
+/// True when the pane runs a coding agent (any profile, or an agent herdr detects).
+pub fn is_agent_pane(backend: &dyn Backend, pane: &str) -> bool {
+    pane_kind(backend, pane).is_agent()
+}
+
+/// True when the pane's foreground program is detected as Claude.
+pub fn is_claude_pane(backend: &dyn Backend, pane: &str) -> bool {
+    pane_kind(backend, pane) == Kind::claude()
 }
 
 pub fn register(ctx: &Ctx, name: &str, pane_id: Option<&str>) -> Result<String> {
@@ -41,15 +73,15 @@ pub fn register(ctx: &Ctx, name: &str, pane_id: Option<&str>) -> Result<String> 
         Some(p) => p.to_string(),
         None => backend.current_pane()?,
     };
-    let command = backend.pane_command(&pane).unwrap_or(None);
-    let kind = detect_kind_with(
-        command.as_deref(),
-        backend_kind == crate::backend::BackendKind::Herdr,
-        || backend.screen_is_claude(&pane),
-    );
-    if kind == Kind::Claude {
+    let kind = pane_kind(backend, &pane);
+    if let Some(a) = kind.agent_name()
+        && agents::herdr_native(a)
+    {
         // herdr: the colony name is also the agent name. tmux: no-op.
-        backend.name_agent(&pane, &name.to_lowercase())?;
+        // Best effort: a taken name must not block registration.
+        if let Err(e) = backend.name_agent(&pane, &name.to_lowercase()) {
+            eprintln!("colony: could not name agent {pane}: {e:#}");
+        }
     }
     let entry = Entry {
         backend: backend_kind,
@@ -107,15 +139,16 @@ mod tests {
             .insert("w1:p1".to_string(), "claude".to_string());
         register(&h.ctx(), "foo", None).unwrap();
         assert!(h.backends.herdr.log.borrow().contains(&"name w1:p1 foo".to_string()));
-        assert_eq!(h.names().get("foo").unwrap().kind, Kind::Claude);
+        assert_eq!(h.names().get("foo").unwrap().kind, Kind::claude());
     }
 
     #[test]
     fn kind_detected_per_d4() {
-        assert_eq!(detect_kind(Some("claude"), true), Kind::Claude);
+        assert_eq!(detect_kind(Some("claude"), true), Kind::claude());
         assert_eq!(detect_kind(None, true), Kind::Shell);
-        assert_eq!(detect_kind(Some("opencode"), true), Kind::Other);
-        assert_eq!(detect_kind(Some("claude"), false), Kind::Claude);
+        // Agent profiles (design: every coding agent is an agent kind, not "other").
+        assert_eq!(detect_kind(Some("opencode"), true), Kind::agent("opencode"));
+        assert_eq!(detect_kind(Some("claude"), false), Kind::claude());
         assert_eq!(detect_kind(Some("zsh"), false), Kind::Shell);
         assert_eq!(detect_kind(Some("bash"), false), Kind::Shell);
         assert_eq!(detect_kind(Some("sh"), false), Kind::Shell);
@@ -140,7 +173,7 @@ mod tests {
         h.backends.tmux.commands.borrow_mut().insert("%2".to_string(), "zsh".to_string());
         h.backends.tmux.claude_screens.borrow_mut().push("%2".to_string());
         register(&h.ctx(), "bo", Some("%2")).unwrap();
-        assert_eq!(h.names().get("bo").unwrap().kind, Kind::Claude);
+        assert_eq!(h.names().get("bo").unwrap().kind, Kind::claude());
         assert!(is_claude_pane(&h.backends.tmux, "%2"));
     }
 
@@ -175,6 +208,34 @@ mod tests {
         let text = std::fs::read_to_string(h.state.path("names.json")).unwrap();
         assert!(!text.to_lowercase().contains("main"), "{text}");
         assert!(!h.state.path("main").exists());
+    }
+
+    #[test]
+    fn opencode_and_codex_detected_on_herdr_and_tmux() {
+        let h = Harness::herdr();
+        h.backends.herdr.commands.borrow_mut().insert("w1:p4".into(), "opencode".into());
+        register(&h.ctx(), "oc", Some("w1:p4")).unwrap();
+        assert_eq!(h.names().get("oc").unwrap().kind, Kind::agent("opencode"));
+        assert!(h.backends.herdr.log.borrow().contains(&"name w1:p4 oc".to_string()));
+        h.backends.herdr.commands.borrow_mut().insert("w1:p5".into(), "codex".into());
+        register(&h.ctx(), "cx", Some("w1:p5")).unwrap();
+        assert_eq!(h.names().get("cx").unwrap().kind, Kind::agent("codex"));
+
+        let t = Harness::new(&[("TMUX", "/tmp/x,1,0")]);
+        t.backends.tmux.commands.borrow_mut().insert("%2".into(), "opencode".into());
+        register(&t.ctx(), "oc", Some("%2")).unwrap();
+        assert_eq!(t.names().get("oc").unwrap().kind, Kind::agent("opencode"));
+        // codex runs under node: found in the pane's processes
+        t.backends.tmux.add_command_pane("%3", "node", None);
+        t.backends.tmux.commands.borrow_mut().insert("%3".into(), "node".into());
+        t.backends.tmux.procs.borrow_mut().insert("%3".into(), vec!["node".into(), "codex".into()]);
+        register(&t.ctx(), "cx", Some("%3")).unwrap();
+        assert_eq!(t.names().get("cx").unwrap().kind, Kind::agent("codex"));
+        // OpenCode under a shell wrapper: its screen markers
+        t.backends.tmux.commands.borrow_mut().insert("%4".into(), "zsh".into());
+        t.backends.tmux.screens.borrow_mut().insert("%4".into(), "Build  ctrl+p commands".into());
+        register(&t.ctx(), "oc2", Some("%4")).unwrap();
+        assert_eq!(t.names().get("oc2").unwrap().kind, Kind::agent("opencode"));
     }
 
     #[test]

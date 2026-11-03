@@ -1,15 +1,15 @@
 ---
 name: colony
-description: Use when the user asks to spawn, start or open a Claude session or pane for another project, to message, ask or coordinate other sessions, to check their progress or output, to act as team leader or receiver, when a [COLONY MSG] block arrives, or when colony, herdr panes, tmux panes or a Telegram bot for sessions are mentioned.
+description: Use when the user asks to spawn, start or open a coding-agent session (Claude Code, OpenCode, Codex, ...) or pane for another project, to message, ask or coordinate other sessions, to check their progress or output, to act as team leader or receiver, when a [COLONY MSG] block arrives, or when colony, herdr panes, tmux panes or a Telegram bot for sessions are mentioned.
 ---
 
 # colony
 
-`colony` (v1.0.0) opens, names and messages terminal panes in herdr or tmux, starts Claude Code in them, and lets sessions talk to each other. It also runs a Telegram bot so the user can reach sessions from a phone. Run it from a Claude session inside herdr or tmux.
+`colony` opens, names and messages terminal panes in herdr or tmux, starts terminal coding agents in them (Claude Code, OpenCode, Codex, or any tool with an agent profile, see `colony agents`), and lets sessions talk to each other. It also runs a Telegram bot so the user can reach sessions from a phone. Run it with your shell tool from an agent session inside herdr or tmux; these instructions apply to whichever agent you are.
 
 ## First steps
 
-1. `colony list` shows named panes: name, pane id, backend, kind, status (idle/working/blocked), cwd. It also shows Claude sessions that are not registered, with kind `claude*` (and a `* not registered` line); their name is the Claude session name (`/rename`) or else the pane id. You can `send`/`read`/`wait`/`close` them by that name or pane id without registering; a name shared by several sessions is an error that lists pane ids.
+1. `colony list` shows named panes: name, pane id, backend, kind, status (idle/working/blocked), cwd. It also shows agent sessions that are not registered, with their agent as kind plus `*` (`claude*`, `opencode*`, `codex*`) and a `* not registered` line; their name is the session name (Claude: `/rename`; others: a one-word terminal title) or else the pane id. You can `send`/`read`/`wait`/`close` them by that name or pane id without registering; a name shared by several sessions is an error that lists pane ids.
 2. If your own pane has no name, run `colony register <name>` (e.g. `lead`) before spawning or sending, so replies can find you.
 
 ## Plain request to command
@@ -18,6 +18,8 @@ description: Use when the user asks to spawn, start or open a Claude session or 
 |---|---|
 | "spawn api with ~/code/api as cwd, bypass permission" | `colony spawn claude api --cwd ~/code/api --bypass` |
 | "open a Claude session for ~/code/web" | `colony spawn claude web --cwd ~/code/web` |
+| "start an OpenCode session for ~/code/web with model X" | `colony spawn opencode web --cwd ~/code/web --model X` |
+| "which agents can colony start?" | `colony agents` |
 | "ask api for the open TODOs" | `colony send "List the open TODOs" api` |
 | "ask api and wait for it to finish" | `colony send "..." api --wait` then `colony read api` |
 | "how is api doing?" | `colony list`, then `colony read api --lines 30` |
@@ -28,19 +30,22 @@ Pick a short name yourself if the user gives none, and say which one you used.
 ## Commands
 
 - `colony list`
+- `colony agents` lists the agent profiles (installed? verified?). `colony setup-agents [--agent X] [--rules]` installs this skill for agents that do not see it yet; run it only when the user asks.
 - `colony register <name> [pane-id]` names an existing pane (default: current).
-- `colony spawn [cmd] [name] [--cwd DIR] [--bypass] [--direction right|down]`
-  - `claude` starts a Claude session; the name is required for it. It gets a short intro message.
+- `colony spawn [agent|cmd] [name] [--cwd DIR] [--bypass] [--model M] [--direction right|down]`
+  - An agent profile name (`claude`, `opencode`, `codex`, or one from `colony agents`) starts that agent; the name is required for it. It gets a short intro message. Use the agent the user asks for; default to your own kind when they do not say.
   - No command opens a shell. `colony split` is the same as `spawn` with no command.
-  - `--bypass` starts Claude with `--dangerously-skip-permissions`; use only when the user asks.
+  - `--bypass` adds the agent's skip-permissions flag (Claude `--dangerously-skip-permissions`, OpenCode `--auto`, Codex `--dangerously-bypass-approvals-and-sandbox`); use only when the user asks. `--model M` passes the agent's model flag.
+  - Any other command just runs in the new pane (kind `other`, no envelope).
   - Default layout: the lead pane keeps the left half; spawned panes stack in a right column with equal heights. `--direction right|down` does a plain split of the current pane instead.
 - `colony send "<msg>" <name|id> [--wait] [--from telegram:<id>]`. The message comes BEFORE the target. `--wait` blocks until the target is idle again (herdr only).
 - `colony read <name|id> [--lines N]` prints recent output (default 50).
 - `colony wait <name|id> --until idle|working|blocked [--timeout SEC]` (herdr only, default 600s).
 - `colony close <name|id>` closes the pane and drops its name.
-- `colony telegram connect <token> [--new-pane]`: save the token, run the bot until Ctrl+C. `--new-pane` runs it in a `telegram-bot` pane, which is right when you run it from a Claude session.
+- `colony telegram connect <token> [--new-pane]`: save the token, run the bot until Ctrl+C. `--new-pane` runs it in a `telegram-bot` pane, which is right when you run it from an agent session.
 - `colony telegram status` shows state and pid; `colony telegram disconnect` stops the bot and deletes the token.
 - `colony telegram receiver <name>` sets the session that gets the user's plain-text phone messages; `--clear` unsets it. The user can also do this from the phone with `/use <name>` (`/use` alone shows buttons to pick one, `/use off` clears); both set the same default, and the last one set wins. `/list` and `/use` are the only bot commands; everything else the user types goes to a session as plain text.
+- `colony telegram forward <id> <target> "<msg>"` hands a phone request to another session so it answers the phone directly (use it instead of plain `colony send`).
 - `colony telegram reply <id> "<text>"` sends an answer to the Telegram chat. colony adds a 🤖 NAME header itself, don't add your own.
 - `colony schedule list`; `colony schedule add-message <id> --cron "<5 fields>" [--tz TZ] [--times N] [--from "<time>"] [--until "<time>"] [--from telegram:<reply-id>] <target> "<message>"`; `colony schedule add-command <id> --cron "<5 fields>" [--tz TZ] [--notify <target>] [--times N] [--from "<time>"] [--until "<time>"] [--from telegram:<reply-id>] "<command>"`; `colony schedule pause <id> <30m|2h|1d>` or `pause <id> until "<time>"`; `colony schedule resume <id>`; `colony schedule rm|enable|disable <id>`. `<time>` is `"YYYY-MM-DD HH:MM"`; default timezone Asia/Jakarta (WIB). The shortest interval is 1 minute.
 - Sessions can send images and files too: `colony telegram reply <id> "<caption>" --photo <path>` (image, up to 10 MB) or `--file <path>` (any file, up to 50 MB). The text is optional and becomes the caption.
@@ -73,7 +78,7 @@ Instruction: ... colony telegram reply k3f9qa "<answer>"
 
 ### Attachments from the phone
 
-The user can send a photo or file from the phone. The Message then ends with a line `Attachment: <absolute path>` (the Message before it is the caption, or `(no caption)`). Open that path with your file-read tool (Read opens images and PDFs) before answering. Answer as usual with `colony telegram reply <id> "<answer>"`; add `--photo <path>` or `--file <path>` to send a file back. The file lives in `~/.colony/inbox/` and is deleted after 7 days, so copy it if you need to keep it. Never print or forward its content beyond what the user asked.
+The user can send a photo or file from the phone. The Message then ends with a line `Attachment: <absolute path>` (the Message before it is the caption, or `(no caption)`). Open that path with your file-read tool (it usually opens images and PDFs too) before answering. Answer as usual with `colony telegram reply <id> "<answer>"`; add `--photo <path>` or `--file <path>` to send a file back. The file lives in `~/.colony/inbox/` and is deleted after 7 days, so copy it if you need to keep it. Never print or forward its content beyond what the user asked.
 
 ### Scheduled messages
 
@@ -124,14 +129,16 @@ When answering a Telegram message:
 
 When the user's phone text reaches you and another session should handle it, forward it so the target answers the phone directly:
 
-`colony send "<msg>" <target> --from telegram:<id>`
+`colony telegram forward <id> <target> "<msg>"` (same as `colony send "<msg>" <target> --from telegram:<id>`)
+
+Never use plain `colony send` for this: the target could then answer only you, not the phone.
 
 Do not relay the answer yourself. When you lead, spawn workers, send each a clear self-contained task, check with `colony wait`/`read`, and report to the user.
 
 ## Pitfalls
 
-- Folder-trust prompt: `spawn` stops with an error if Claude has not trusted the `--cwd` folder. Tell the user to accept the prompt in the new pane, then run `colony register <name> <pane-id>` with the pane id from the error.
-- Sending to a non-Claude pane (shell, other tools) types raw text with no envelope, and a shell will run it. Check `kind` in `colony list` first; never send text you would not want executed.
+- Folder-trust or startup prompt: `spawn` stops with an error if the agent shows a trust or bypass dialog (Claude, Codex) or does not become ready. colony never answers such a dialog. Tell the user to accept the prompt in the new pane, then run `colony register <name> <pane-id>` with the pane id from the error.
+- Sending to a pane that is not an agent (shell, other programs) types raw text with no envelope, and a shell will run it. Check `kind` in `colony list` first; never send text you would not want executed.
 - Telegram replies work only for messages that came from Telegram. For a peer session use `colony send`.
 - `wait` and `--wait` need herdr; on tmux use `colony read` to poll.
 - Never paste the bot token into chat or logs. Pass it only to `telegram connect`; the user supplies it. Only the first person to message the bot after `connect` can use it.

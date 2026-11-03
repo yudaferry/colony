@@ -13,12 +13,64 @@ pub enum BackendKind {
     Tmux,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
+/// What runs in a pane. Stored as one string: `shell`, `other`, or the agent profile name
+/// (`claude`, `opencode`, ...), so names.json files written before agent profiles
+/// (`"kind":"claude"`) load unchanged.
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub enum Kind {
-    Claude,
+    /// A coding agent; the profile name (or herdr's agent kind when no profile has it).
+    Agent(String),
     Shell,
     Other,
+}
+
+impl Kind {
+    pub fn agent(name: &str) -> Self {
+        Kind::Agent(name.to_string())
+    }
+
+    /// The Claude Code agent kind.
+    pub fn claude() -> Self {
+        Kind::agent("claude")
+    }
+
+    pub fn is_agent(&self) -> bool {
+        matches!(self, Kind::Agent(_))
+    }
+
+    /// The agent name, for an agent kind.
+    pub fn agent_name(&self) -> Option<&str> {
+        match self {
+            Kind::Agent(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Kind::Agent(a) => a,
+            Kind::Shell => "shell",
+            Kind::Other => "other",
+        }
+    }
+}
+
+impl Serialize for Kind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = String::deserialize(d)?;
+        Ok(match v.as_str() {
+            "shell" => Kind::Shell,
+            "other" => Kind::Other,
+            "" => return Err(serde::de::Error::custom("empty kind")),
+            a => Kind::Agent(a.to_string()),
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -105,7 +157,7 @@ mod tests {
         Entry {
             backend,
             pane_id: pane.to_string(),
-            kind: Kind::Claude,
+            kind: Kind::claude(),
             cwd: None,
             created_at: Utc.with_ymd_and_hms(2026, 10, 29, 14, 52, 3).unwrap(),
             spawned_by: None,
@@ -175,6 +227,24 @@ mod tests {
         let n: Names = serde_json::from_str(old).unwrap();
         assert_eq!(n.get("bo").unwrap().spawned_by, None);
         assert!(!serde_json::to_string(&n).unwrap().contains("spawned_by"));
+    }
+
+    #[test]
+    fn legacy_claude_kind_loads_and_agent_kinds_round_trip() {
+        let old = r#"{"bo":{"backend":"tmux","pane_id":"%2","kind":"claude","cwd":null,"created_at":"2026-10-29T14:52:03Z"},
+                      "sh":{"backend":"herdr","pane_id":"w1:p3","kind":"shell","cwd":null,"created_at":"2026-10-29T14:52:03Z"}}"#;
+        let n: Names = serde_json::from_str(old).unwrap();
+        assert_eq!(n.get("bo").unwrap().kind, Kind::claude());
+        assert_eq!(n.get("sh").unwrap().kind, Kind::Shell);
+        let mut n = n;
+        let mut e = n.get("bo").unwrap().clone();
+        e.kind = Kind::agent("opencode");
+        e.pane_id = "%9".into();
+        n.insert("oc", e);
+        let text = serde_json::to_string(&n).unwrap();
+        assert!(text.contains(r#""kind":"opencode""#) && text.contains(r#""kind":"claude""#), "{text}");
+        let back: Names = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.get("oc").unwrap().kind, Kind::agent("opencode"));
     }
 
     #[test]

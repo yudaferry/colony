@@ -23,7 +23,7 @@ mod tests {
     #[test]
     fn read_herdr_claude() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         *h.backends.herdr.read_text.borrow_mut() = "hello\nworld".to_string();
         assert_eq!(read(&h.ctx(), "bo", 50).unwrap(), "hello\nworld");
         assert!(h.backends.herdr.log.borrow().contains(&"read w1:p2 50".to_string()));
@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn read_lines_limit() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         let text: Vec<String> = (1..=100).map(|i| format!("line{i}")).collect();
         *h.backends.herdr.read_text.borrow_mut() = text.join("\n");
         let out = read(&h.ctx(), "bo", 10).unwrap();

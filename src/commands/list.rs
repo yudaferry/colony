@@ -16,29 +16,32 @@ pub struct ListRow {
     pub kind: Kind,
     pub status: String,
     pub cwd: String,
-    /// False for a Claude session found by discovery (never in `names.json`).
+    /// False for an agent session found by discovery (never in `names.json`).
     pub registered: bool,
 }
 
 impl ListRow {
-    /// `claude*` marks an unregistered session.
+    /// `claude*` / `opencode*` marks an unregistered session.
     pub fn kind_label(&self) -> String {
-        format!("{}{}", kind_str(self.kind), if self.registered { "" } else { "*" })
+        format!("{}{}", kind_str(&self.kind), if self.registered { "" } else { "*" })
     }
 }
 
 pub const UNREGISTERED_NOTE: &str = "* not registered";
 
-/// Rows for every registered pane, then every unregistered Claude session the backends
+/// Rows for every registered pane, then every unregistered agent session the backends
 /// can see (one `list_panes` per backend; an unreachable backend adds nothing). Stale names (backend answered, pane absent)
 /// are removed from `names.json`; if a backend query fails the entries stay and
 /// show status `?` (D-18).
 pub fn list_rows(ctx: &Ctx) -> Result<Vec<ListRow>> {
-    let names: Names = ctx.state.read_json(NAMES_FILE)?;
+    let mut names: Names = ctx.state.read_json(NAMES_FILE)?;
     let mut rows = Vec::new();
     let mut stale: Vec<(BackendKind, String)> = Vec::new();
     for backend in [BackendKind::Herdr, BackendKind::Tmux] {
         let panes = ctx.backends.get(backend).list_panes();
+        if let Ok(ps) = &panes {
+            crate::discover::upgrade_kinds(ctx, backend, ps, &mut names);
+        }
         for (name, e) in names.0.iter().filter(|(_, e)| e.backend == backend) {
             let status = match &panes {
                 Err(_) => "?".to_string(),
@@ -57,7 +60,7 @@ pub fn list_rows(ctx: &Ctx) -> Result<Vec<ListRow>> {
                 name: name.clone(),
                 pane_id: e.pane_id.clone(),
                 backend,
-                kind: e.kind,
+                kind: e.kind.clone(),
                 status,
                 cwd: e.cwd.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| DASH.to_string()),
                 registered: true,
@@ -69,7 +72,7 @@ pub fn list_rows(ctx: &Ctx) -> Result<Vec<ListRow>> {
                     name: d.name,
                     pane_id: d.pane_id,
                     backend,
-                    kind: Kind::Claude,
+                    kind: Kind::Agent(d.agent),
                     status: d.state.map_or_else(|| DASH.to_string(), |s| state_str(s).to_string()),
                     cwd: d.cwd.filter(|c| !c.is_empty()).unwrap_or_else(|| DASH.to_string()),
                     registered: false,
@@ -160,7 +163,7 @@ mod tests {
     fn herdr_claude_shows_agent_status() {
         let h = Harness::herdr();
         h.backends.herdr.add_pane("w1:p2", Some(("claude", AgentState::Working)));
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         let out = list(&h.ctx()).unwrap();
         let row = out.lines().nth(1).unwrap();
         assert!(row.contains("working"), "{out}");
@@ -180,7 +183,7 @@ mod tests {
     fn stale_names_dropped_and_saved() {
         let h = Harness::herdr();
         h.add_name("alive", BackendKind::Herdr, "w1:p1", Kind::Shell);
-        h.add_name("gone", BackendKind::Herdr, "w1:p9", Kind::Claude);
+        h.add_name("gone", BackendKind::Herdr, "w1:p9", Kind::claude());
         let out = list(&h.ctx()).unwrap();
         assert!(out.contains("alive"), "{out}");
         assert!(!out.contains("gone"), "{out}");
@@ -192,7 +195,7 @@ mod tests {
     #[test]
     fn list_keeps_entries_when_backend_errors() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p9", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p9", Kind::claude());
         h.backends.herdr.fail_list.set(true);
         let rows = list_rows(&h.ctx()).unwrap();
         assert_eq!(rows.len(), 1);
@@ -201,9 +204,20 @@ mod tests {
     }
 
     #[test]
+    fn list_upgrades_other_to_detected_agent() {
+        let h = Harness::herdr();
+        h.add_name("test1", BackendKind::Herdr, "w1:p7", Kind::Other);
+        h.backends.herdr.add_agent("w1:p7", "opencode", AgentState::Idle, None);
+        let rows = list_rows(&h.ctx()).unwrap();
+        let r = rows.iter().find(|r| r.name == "test1").unwrap();
+        assert_eq!(r.kind, Kind::agent("opencode"));
+        assert_eq!(h.names().get("test1").unwrap().kind, Kind::agent("opencode"));
+    }
+
+    #[test]
     fn no_main_tag() {
         let h = Harness::herdr();
-        h.add_name("leader", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("leader", BackendKind::Herdr, "w1:p1", Kind::claude());
         let out = list(&h.ctx()).unwrap();
         assert!(!out.to_lowercase().contains("main"), "{out}");
     }

@@ -7,8 +7,9 @@
 
 use super::runner::sv;
 use super::{
-    AgentState, Backend, BackendError, BackendKind, Direction, Kind, PaneInfo, PaneRef, Runner,
+    AgentState, Backend, BackendError, BackendKind, Direction, PaneInfo, PaneRef, Runner, await_ready,
 };
+use crate::agents::{Profile, StartOpts, herdr_native};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::path::Path;
@@ -16,14 +17,30 @@ use std::time::Duration;
 
 const HERDR: &str = "herdr";
 
+/// Screen polls for an agent herdr cannot start itself: 20 x 0.5 s after `pane run`.
+const START_POLLS: u32 = 20;
+const START_POLL_PAUSE: Duration = Duration::from_millis(500);
+
 pub struct Herdr<R: Runner> {
     runner: R,
     env_pane: Option<String>,
+    /// Injectable so tests do not wait.
+    sleep: Box<dyn Fn(Duration)>,
 }
 
 impl<R: Runner> Herdr<R> {
     pub fn new(runner: R, env_pane: Option<String>) -> Self {
-        Self { runner, env_pane }
+        Self::with_sleep(runner, env_pane, Box::new(std::thread::sleep))
+    }
+
+    pub fn with_sleep(runner: R, env_pane: Option<String>, sleep: Box<dyn Fn(Duration)>) -> Self {
+        Self { runner, env_pane, sleep }
+    }
+
+    /// The pane's recent screen text.
+    fn pane_text(&self, pane: &str, lines: usize) -> Result<String> {
+        let n = lines.to_string();
+        self.raw(&["pane", "read", pane, "--source", "recent-unwrapped", "--lines", n.as_str()])
     }
 
     pub fn runner(&self) -> &R {
@@ -119,9 +136,10 @@ impl<R: Runner> Herdr<R> {
         Ok(())
     }
 
-    /// herdr agent name: the colony name for named panes, else the pane id.
+    /// herdr agent target: always the pane id (accepted by every `agent` command), so a
+    /// missing or stale herdr agent name cannot break delivery.
     fn agent_target<'a>(target: &'a PaneRef) -> &'a str {
-        target.name.as_deref().unwrap_or(&target.pane_id)
+        &target.pane_id
     }
 }
 
@@ -152,6 +170,20 @@ fn parse_json(out: &str, args: &[&str]) -> Result<Value> {
         bail!("herdr error {code}: {msg}");
     }
     Ok(v)
+}
+
+/// True when the target is an agent herdr knows (so `agent prompt/read/wait` work).
+fn native_agent(target: &PaneRef) -> bool {
+    target.kind.agent_name().is_some_and(herdr_native)
+}
+
+/// Shell-quotes a word only when needed.
+fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&b)) {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// herdr `agent_status` -> colony state. `done` (finished, not yet viewed)
@@ -259,19 +291,43 @@ impl<R: Runner> Backend for Herdr<R> {
         self.ok(&["pane", "run", pane, cmd])
     }
 
-    fn start_claude(&self, pane: &str, name: &str, bypass: bool) -> Result<()> {
-        let mut args = vec![
-            "agent", "start", name, "--kind", "claude", "--pane", pane, "--", "-n", name,
-        ];
-        if bypass {
-            args.push("--dangerously-skip-permissions");
-        }
+    /// A profile with a herdr kind: `herdr agent start <name> --kind <k> --pane <id> -- <args>`
+    /// (herdr waits for readiness; `agent_not_ready` means a startup prompt is open). Else the
+    /// command runs in the pane and the screen is polled for the profile's markers.
+    fn start_agent(&self, pane: &str, name: &str, profile: &Profile, opts: &StartOpts) -> Result<()> {
+        let words = profile.argv(name, opts);
+        let Some(kind) = profile.herdr_kinds.first() else {
+            let line = words.iter().map(|w| shell_word(&w.text)).collect::<Vec<_>>().join(" ");
+            self.ok(&["pane", "run", pane, line.as_str()])?;
+            return await_ready(
+                profile,
+                pane,
+                name,
+                START_POLLS,
+                START_POLL_PAUSE,
+                || self.pane_text(pane, 40),
+                &*self.sleep,
+            );
+        };
+        let mut args = vec!["agent", "start", name, "--kind", kind.as_str(), "--pane", pane, "--"];
+        // herdr runs the kind's canonical executable: pass only the arguments.
+        args.extend(words.iter().skip(1).map(|w| w.text.as_str()));
         match self.json(&args) {
             Ok(_) => Ok(()),
-            Err(e) if format!("{e:#}").contains("agent_not_ready") => Err(anyhow!(
-                "Claude in pane {pane} is waiting for you to accept the folder-trust prompt; \
-                 accept it there, then run: colony register {name} {pane}"
-            )),
+            Err(e) if format!("{e:#}").contains("agent_not_ready") => {
+                let label = profile.label();
+                Err(if profile.trust_markers.is_empty() {
+                    anyhow!(
+                        "{label} in pane {pane} is not ready yet (it may be waiting on a startup prompt); \
+                         answer it there, then run: colony register {name} {pane}"
+                    )
+                } else {
+                    anyhow!(
+                        "{label} in pane {pane} is waiting for you to accept the folder-trust prompt; \
+                         accept it there, then run: colony register {name} {pane}"
+                    )
+                })
+            }
             Err(e) => Err(e),
         }
     }
@@ -281,7 +337,7 @@ impl<R: Runner> Backend for Herdr<R> {
     }
 
     fn send(&self, target: &PaneRef, text: &str) -> Result<()> {
-        if target.kind == Kind::Claude {
+        if native_agent(target) {
             self.json(&["agent", "prompt", Self::agent_target(target), text])
                 .map(|_| ())
         } else {
@@ -291,7 +347,7 @@ impl<R: Runner> Backend for Herdr<R> {
 
     fn read(&self, target: &PaneRef, lines: usize) -> Result<String> {
         let n = lines.to_string();
-        if target.kind == Kind::Claude {
+        if native_agent(target) {
             self.raw(&[
                 "agent",
                 "read",
@@ -315,9 +371,9 @@ impl<R: Runner> Backend for Herdr<R> {
     }
 
     fn wait(&self, target: &PaneRef, until: AgentState, timeout: Duration) -> Result<()> {
-        if target.kind != Kind::Claude {
+        if !native_agent(target) {
             return Err(BackendError::Other(format!(
-                "{} is not a Claude agent pane; wait needs an agent",
+                "{} is not an agent pane herdr knows; wait needs an agent",
                 target.pane_id
             ))
             .into());
@@ -336,6 +392,32 @@ impl<R: Runner> Backend for Herdr<R> {
 
     fn close(&self, pane: &str) -> Result<()> {
         self.ok(&["pane", "close", pane])
+    }
+
+    fn screen(&self, pane: &str) -> Option<String> {
+        self.pane_text(pane, 40).ok()
+    }
+
+    /// Foreground process names and the basename of their first two argv words.
+    fn pane_processes(&self, pane: &PaneInfo) -> Vec<String> {
+        let Ok(v) = self.json(&["pane", "process-info", "--pane", pane.pane_id.as_str()]) else {
+            return Vec::new();
+        };
+        let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+        let mut out = Vec::new();
+        for p in v.pointer("/result/process_info/foreground_processes").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(n) = p.get("name").and_then(Value::as_str) {
+                out.push(n.to_string());
+            }
+            for a in p.get("argv").and_then(Value::as_array).into_iter().flatten().take(2) {
+                if let Some(a) = a.as_str() {
+                    let b = base(a);
+                    out.push(b.split('.').next().unwrap_or(&b).to_string());
+                    out.push(b);
+                }
+            }
+        }
+        out
     }
 
     fn agent_status(&self, target: &PaneRef) -> Result<Option<AgentState>> {
@@ -361,6 +443,7 @@ impl<R: Runner> Backend for Herdr<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::Kind;
     use crate::backend::FakeRunner;
     use std::path::PathBuf;
 
@@ -369,8 +452,12 @@ mod tests {
     const AGENT_LIST: &str = include_str!("../../tests/fixtures/herdr/agent_list.json");
     const AGENT_READ: &str = include_str!("../../tests/fixtures/herdr/agent_read.txt");
 
+    fn claude() -> &'static Profile {
+        crate::agents::builtin("claude")
+    }
+
     fn herdr() -> Herdr<FakeRunner> {
-        Herdr::new(FakeRunner::new(), Some("w8:pZ".to_string()))
+        Herdr::with_sleep(FakeRunner::new(), Some("w8:pZ".to_string()), Box::new(|_| {}))
     }
 
     fn target(kind: Kind, name: Option<&str>, pane: &str) -> PaneRef {
@@ -437,7 +524,7 @@ mod tests {
         h.runner().push_ok(AGENT_LIST);
         h.runner().push_ok(AGENT_LIST);
         h.runner().push_ok(AGENT_LIST);
-        let t = |p| target(Kind::Claude, None, p);
+        let t = |p| target(Kind::claude(), None, p);
         assert_eq!(h.agent_status(&t("wB:pN")).unwrap(), Some(AgentState::Idle));
         assert_eq!(h.agent_status(&t("w8:pZ")).unwrap(), Some(AgentState::Working));
         assert_eq!(h.agent_status(&t("w8:p11")).unwrap(), None);
@@ -447,7 +534,7 @@ mod tests {
     fn start_claude_bypass_argv() {
         let h = herdr();
         h.runner().push_ok("{}");
-        h.start_claude("w8:p12", "bo", true).unwrap();
+        h.start_agent("w8:p12", "bo", claude(), &StartOpts { bypass: true, ..Default::default() }).unwrap();
         assert_eq!(
             h.runner().calls(),
             vec![sv(&[
@@ -461,7 +548,7 @@ mod tests {
     fn start_claude_no_bypass_omits_flag() {
         let h = herdr();
         h.runner().push_ok("{}");
-        h.start_claude("w8:p12", "bo", false).unwrap();
+        h.start_agent("w8:p12", "bo", claude(), &StartOpts::default()).unwrap();
         let call = &h.runner().calls()[0];
         assert!(!call.iter().any(|a| a == "--dangerously-skip-permissions"));
         assert_eq!(call.last().unwrap(), "bo");
@@ -474,7 +561,7 @@ mod tests {
             "herdr agent start failed (exit status: 1): \
              {\"error\":{\"code\":\"agent_not_ready\",\"message\":\"blocked during startup\"}}",
         );
-        let msg = h.start_claude("w8:p12", "bo", false).unwrap_err().to_string();
+        let msg = h.start_agent("w8:p12", "bo", claude(), &StartOpts::default()).unwrap_err().to_string();
         assert_eq!(
             msg,
             "Claude in pane w8:p12 is waiting for you to accept the folder-trust prompt; \
@@ -483,10 +570,56 @@ mod tests {
     }
 
     #[test]
+    fn start_opencode_not_ready_has_generic_error() {
+        let h = herdr();
+        h.runner().push_err("{\"error\":{\"code\":\"agent_not_ready\",\"message\":\"x\"}}");
+        let p = crate::agents::builtin("opencode");
+        let msg = h.start_agent("w8:p12", "oc", p, &StartOpts::default()).unwrap_err().to_string();
+        assert!(msg.starts_with("OpenCode in pane w8:p12 is not ready yet"), "{msg}");
+        assert!(msg.contains("colony register oc w8:p12"), "{msg}");
+    }
+
+    #[test]
+    fn start_profile_without_herdr_kind_runs_command_and_watches_screen() {
+        let reg = crate::agents::Profiles::from_json(
+            r#"{"mytool": {"command": "mytool --tui", "name_args": "--title {name}", "ready_markers": ["mytool ready"],
+                "trust_markers": ["trust this dir"]}}"#,
+        )
+        .unwrap();
+        let p = reg.get("mytool").unwrap();
+        let h = herdr();
+        h.runner().push_ok(""); // pane run
+        h.runner().push_ok("starting\n");
+        h.runner().push_ok("MyTool ready\n");
+        h.start_agent("w8:p12", "my agent", p, &StartOpts::default()).unwrap();
+        let calls = h.runner().calls();
+        assert_eq!(calls[0], sv(&["herdr", "pane", "run", "w8:p12", "mytool --tui --title 'my agent'"]));
+        assert_eq!(calls.len(), 3);
+        let h = herdr();
+        h.runner().push_ok("");
+        h.runner().push_ok("Trust this dir? 1. yes\n");
+        let msg = h.start_agent("w8:p12", "m", p, &StartOpts::default()).unwrap_err().to_string();
+        assert!(msg.contains("waiting for you to accept the folder-trust prompt"), "{msg}");
+    }
+
+    #[test]
+    fn opencode_agent_uses_agent_prompt_and_read() {
+        let h = herdr();
+        h.runner().push_ok("{}");
+        h.runner().push_ok("out");
+        let t = target(Kind::agent("opencode"), Some("oc"), "wE:p1");
+        h.send(&t, "hi").unwrap();
+        h.read(&t, 5).unwrap();
+        let calls = h.runner().calls();
+        assert_eq!(calls[0], sv(&["herdr", "agent", "prompt", "wE:p1", "hi"]));
+        assert_eq!(calls[1][..4], sv(&["herdr", "agent", "read", "wE:p1"])[..]);
+    }
+
+    #[test]
     fn start_claude_other_errors_pass_through() {
         let h = herdr();
         h.runner().push_err("something else");
-        let msg = h.start_claude("w8:p12", "bo", false).unwrap_err().to_string();
+        let msg = h.start_agent("w8:p12", "bo", claude(), &StartOpts::default()).unwrap_err().to_string();
         assert!(msg.contains("something else"));
     }
 
@@ -570,8 +703,8 @@ mod tests {
     fn send_claude_uses_agent_prompt() {
         let h = herdr();
         h.runner().push_ok("{}");
-        h.send(&target(Kind::Claude, Some("bo"), "w8:p12"), "hello").unwrap();
-        assert_eq!(h.runner().calls(), vec![sv(&["herdr", "agent", "prompt", "bo", "hello"])]);
+        h.send(&target(Kind::claude(), Some("bo"), "w8:p12"), "hello").unwrap();
+        assert_eq!(h.runner().calls(), vec![sv(&["herdr", "agent", "prompt", "w8:p12", "hello"])]);
     }
 
     #[test]
@@ -599,15 +732,30 @@ mod tests {
     }
 
     #[test]
+    fn agent_commands_target_pane_id_not_name() {
+        let h = herdr();
+        let t = target(Kind::agent("opencode"), Some("test1"), "wE:p6");
+        h.runner().push_ok("{}");
+        h.runner().push_ok("out");
+        h.runner().push_ok("{}");
+        h.send(&t, "x").unwrap();
+        h.read(&t, 5).unwrap();
+        h.wait(&t, AgentState::Blocked, Duration::from_secs(1)).unwrap();
+        let calls = h.runner().calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|c| c[3] == "wE:p6" && !c.contains(&"test1".to_string())), "{calls:?}");
+    }
+
+    #[test]
     fn read_claude_lines_argv() {
         let h = herdr();
         h.runner().push_ok(AGENT_READ);
-        let out = h.read(&target(Kind::Claude, Some("bo"), "w8:p12"), 50).unwrap();
+        let out = h.read(&target(Kind::claude(), Some("bo"), "w8:p12"), 50).unwrap();
         assert_eq!(out, AGENT_READ);
         assert_eq!(
             h.runner().calls(),
             vec![sv(&[
-                "herdr", "agent", "read", "bo", "--source", "recent-unwrapped", "--lines", "50"
+                "herdr", "agent", "read", "w8:p12", "--source", "recent-unwrapped", "--lines", "50"
             ])]
         );
     }
@@ -630,7 +778,7 @@ mod tests {
         let h = herdr();
         h.runner().push_ok("{}");
         h.wait(
-            &target(Kind::Claude, Some("bo"), "w8:p12"),
+            &target(Kind::claude(), Some("bo"), "w8:p12"),
             AgentState::Idle,
             Duration::from_secs(600),
         )
@@ -638,7 +786,7 @@ mod tests {
         assert_eq!(
             h.runner().calls(),
             vec![sv(&[
-                "herdr", "agent", "wait", "bo", "--until", "idle", "--until", "done", "--timeout",
+                "herdr", "agent", "wait", "w8:p12", "--until", "idle", "--until", "done", "--timeout",
                 "600000"
             ])]
         );
@@ -649,7 +797,7 @@ mod tests {
         let h = herdr();
         h.runner().push_ok("{}");
         h.wait(
-            &target(Kind::Claude, Some("bo"), "w8:p12"),
+            &target(Kind::claude(), Some("bo"), "w8:p12"),
             AgentState::Blocked,
             Duration::from_secs(2),
         )
@@ -657,7 +805,7 @@ mod tests {
         assert_eq!(
             h.runner().calls(),
             vec![sv(&[
-                "herdr", "agent", "wait", "bo", "--until", "blocked", "--timeout", "2000"
+                "herdr", "agent", "wait", "w8:p12", "--until", "blocked", "--timeout", "2000"
             ])]
         );
     }
@@ -696,7 +844,7 @@ mod tests {
     #[test]
     fn herdr_send_passes_tricky_text_verbatim() {
         let text = "-x \"q\" $HOME `id`\nline2";
-        for kind in [Kind::Claude, Kind::Shell] {
+        for kind in [Kind::claude(), Kind::Shell] {
             let h = herdr();
             h.runner().push_ok("{}");
             h.send(&target(kind, Some("bo"), "w8:p12"), text).unwrap();

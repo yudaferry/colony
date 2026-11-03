@@ -5,8 +5,10 @@
 use super::runner::sv;
 use super::{
     AgentState, Backend, BackendError, BackendKind, Direction, Kind, PaneInfo, PaneRef, Runner,
+    await_ready,
 };
-use anyhow::{Result, anyhow};
+use crate::agents::{Profile, StartOpts, Submit, Word, submit_of};
+use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
 
@@ -19,45 +21,12 @@ const TUI_RENDER_PAUSE: Duration = Duration::from_secs(1);
 /// After the pane leaves the shell, look at the screen up to 10 x 0.5 s = 5 s.
 const DIALOG_POLLS: u32 = 10;
 
-/// Startup dialogs, matched on lowercased screen text. These are the dialogs' own
-/// wording, not bare words: the normal footer of a `--dangerously-skip-permissions`
-/// session says "bypass permissions on" and must not match.
-/// - folder trust: "do you trust the files in this folder" (or "trust this folder")
-/// - bypass warning: "bypass permissions mode" together with its choices
-///   "yes, i accept" / "no, exit"
-fn startup_dialog(low: &str) -> Option<&'static str> {
-    if low.contains("bypass permissions mode")
-        && (low.contains("yes, i accept") || low.contains("no, exit"))
-    {
-        return Some("bypass-permissions prompt");
-    }
-    if low.contains("do you trust the files in this folder") || low.contains("trust this folder") {
-        return Some("folder-trust prompt");
-    }
-    None
-}
-
 /// A Claude screen (lowercased text), also in a narrow pane where the footer is cut to
 /// `⏵⏵ bypass`: any footer marker, the banner, or the prompt box (a `❯` line next to a
 /// horizontal rule). Never true on a startup dialog, which also draws a `❯` and rules.
+/// The markers live in the built-in `claude` profile (`src/agents.rs`).
 pub fn claude_ready(low: &str) -> bool {
-    if startup_dialog(low).is_some() {
-        return false;
-    }
-    let marker = [
-        "? for shortcuts",
-        "bypass permissions on",
-        "accept edits on",
-        "plan mode on",
-        "shift+tab to cycle",
-        "\u{23f5}\u{23f5}",
-        "claude code v",
-    ]
-    .iter()
-    .any(|m| low.contains(m));
-    let prompt_box = low.lines().any(|l| l.trim_start().starts_with('\u{276f}'))
-        && low.lines().any(|l| l.matches('\u{2500}').count() >= 5);
-    marker || prompt_box
+    crate::agents::builtin("claude").ready(low)
 }
 
 pub struct Tmux<R: Runner> {
@@ -180,12 +149,38 @@ pub fn wrap_cmd(cmd: &str) -> String {
     format!("zsh -c {}", shell_quote(&format!("{cmd}; exec zsh")))
 }
 
-fn claude_cmd(name: &str, bypass: bool) -> String {
-    let mut cmd = format!("claude -n {}", shell_quote(name));
-    if bypass {
-        cmd.push_str(" --dangerously-skip-permissions");
+/// The agent's command line for a shell: substituted words are always quoted.
+fn agent_cmd(words: &[Word]) -> String {
+    words
+        .iter()
+        .map(|w| if w.subst { shell_quote(&w.text) } else { w.text.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Basename of the program and, for an interpreter (`node x/codex.js`), of its script.
+fn proc_names(pid: u32) -> Vec<String> {
+    let base = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let mut out = Vec::new();
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        out.push(comm.trim().to_string());
     }
-    cmd
+    if let Ok(cmd) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        let args: Vec<String> = cmd
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .take(2)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        for a in args {
+            let b = base(&a);
+            // `codex.js` -> `codex`
+            let stem = b.split('.').next().unwrap_or(&b).to_string();
+            out.push(b);
+            out.push(stem);
+        }
+    }
+    out
 }
 
 impl<R: Runner> Backend for Tmux<R> {
@@ -251,32 +246,20 @@ impl<R: Runner> Backend for Tmux<R> {
         self.tmux(&["respawn-pane", "-k", "-t", pane, wrapped.as_str()]).map(|_| ())
     }
 
-    fn start_claude(&self, pane: &str, name: &str, bypass: bool) -> Result<()> {
-        self.run_program(pane, &claude_cmd(name, bypass))?;
+    fn start_agent(&self, pane: &str, name: &str, profile: &Profile, opts: &StartOpts) -> Result<()> {
+        self.run_program(pane, &agent_cmd(&profile.argv(name, opts)))?;
         self.wait_for_pane(pane);
         // Never type into a startup dialog: poll the screen until a dialog or a
-        // ready Claude screen shows. A dialog, or no ready screen in time, fails closed.
-        for i in 0..DIALOG_POLLS {
-            let screen = self.tmux(&["capture-pane", "-p", "-t", pane])?;
-            let low = screen.to_lowercase();
-            if let Some(what) = startup_dialog(&low) {
-                return Err(anyhow!(
-                    "Claude in pane {pane} is waiting for you to accept the {what}; \
-                     accept it there, then run: colony register {name} {pane}"
-                ));
-            }
-            if claude_ready(&low) {
-                return Ok(());
-            }
-            if i + 1 < DIALOG_POLLS {
-                (self.sleep)(START_POLL_PAUSE);
-            }
-        }
-        Err(anyhow!(
-            "Claude in pane {pane} did not show a ready screen within {}s; nothing was typed. \
-             Check the pane, then run: colony register {name} {pane}",
-            DIALOG_POLLS as u64 * START_POLL_PAUSE.as_millis() as u64 / 1000
-        ))
+        // ready screen shows. A dialog, or no ready screen in time, fails closed.
+        await_ready(
+            profile,
+            pane,
+            name,
+            DIALOG_POLLS,
+            START_POLL_PAUSE,
+            || self.tmux(&["capture-pane", "-p", "-t", pane]),
+            &*self.sleep,
+        )
     }
 
     fn name_agent(&self, _pane: &str, _name: &str) -> Result<()> {
@@ -285,7 +268,12 @@ impl<R: Runner> Backend for Tmux<R> {
 
     fn send(&self, target: &PaneRef, text: &str) -> Result<()> {
         let pane = target.pane_id.as_str();
-        if target.kind != Kind::Claude && self.looks_like_opencode(pane) {
+        let paste = match &target.kind {
+            Kind::Agent(a) => submit_of(a) == Submit::PasteBuffer,
+            // A pane not known as an agent: sniff for OpenCode (D-10).
+            _ => self.looks_like_opencode(pane),
+        };
+        if paste {
             self.tmux(&["set-buffer", "--", text])?;
             self.tmux(&["paste-buffer", "-p", "-t", pane])?;
         } else {
@@ -318,9 +306,12 @@ impl<R: Runner> Backend for Tmux<R> {
         Ok(None)
     }
 
-    fn screen_is_claude(&self, pane: &str) -> bool {
-        self.tmux(&["capture-pane", "-p", "-t", pane])
-            .is_ok_and(|s| claude_ready(&s.to_lowercase()))
+    fn screen(&self, pane: &str) -> Option<String> {
+        self.tmux(&["capture-pane", "-p", "-t", pane]).ok()
+    }
+
+    fn pane_processes(&self, pane: &PaneInfo) -> Vec<String> {
+        pane.pid.map(process_tree).unwrap_or_default().into_iter().flat_map(proc_names).collect()
     }
 
     fn claude_pids(&self, pane: &PaneInfo) -> Vec<u32> {
@@ -341,6 +332,14 @@ mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    fn claude() -> &'static Profile {
+        crate::agents::builtin("claude")
+    }
+
+    fn bypass(b: bool) -> StartOpts {
+        StartOpts { bypass: b, ..Default::default() }
+    }
 
     fn tmux() -> Tmux<FakeRunner> {
         Tmux::with_sleep(FakeRunner::new(), Some("%1".to_string()), Box::new(|_| {}))
@@ -438,7 +437,7 @@ mod tests {
         t.runner().push_ok("zsh\n"); // still a shell
         t.runner().push_ok("claude\n"); // started
         t.runner().push_ok("> \n  ? for shortcuts\n"); // capture-pane: ready screen
-        t.start_claude("%5", "bo", true).unwrap();
+        t.start_agent("%5", "bo", claude(), &bypass(true)).unwrap();
         let calls = t.runner().calls();
         assert_eq!(
             calls[0],
@@ -460,7 +459,7 @@ mod tests {
         t.runner().push_ok(""); // respawn-pane
         t.runner().push_ok("claude\n");
         t.runner().push_ok(screen);
-        let r = t.start_claude("%5", "bo", false);
+        let r = t.start_agent("%5", "bo", claude(), &bypass(false));
         assert!(!t.runner().calls().iter().any(|c| c.contains(&"send-keys".to_string())));
         r
     }
@@ -477,7 +476,7 @@ mod tests {
         t.runner().push_ok(""); // respawn-pane
         t.runner().push_ok("claude\n");
         t.runner().push_ok(screen);
-        t.start_claude("%5", "bo", true).unwrap();
+        t.start_agent("%5", "bo", claude(), &bypass(true)).unwrap();
         assert!(!t.runner().calls().iter().any(|c| c.contains(&"send-keys".to_string())));
         assert!(claude_ready("\u{23f5}\u{23f5} bypass"));
         assert!(claude_ready("\u{276f} try\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}"));
@@ -506,7 +505,7 @@ mod tests {
         t.runner().push_ok(""); // respawn-pane
         t.runner().push_ok("claude\n");
         t.runner().push_ok("> \n  bypass permissions on (shift+tab to cycle)\n");
-        t.start_claude("%5", "bo", true).unwrap();
+        t.start_agent("%5", "bo", claude(), &bypass(true)).unwrap();
     }
 
     #[test]
@@ -516,7 +515,7 @@ mod tests {
         t.runner().push_ok("claude\n");
         t.runner().push_ok(""); // blank first capture
         t.runner().push_ok("Do you trust the files in this folder?\n1. Yes\n");
-        let e = t.start_claude("%5", "bo", false).unwrap_err();
+        let e = t.start_agent("%5", "bo", claude(), &bypass(false)).unwrap_err();
         assert!(format!("{e:#}").contains("colony register bo %5"));
         assert!(!t.runner().calls().iter().any(|c| c.contains(&"send-keys".to_string())));
     }
@@ -538,7 +537,7 @@ mod tests {
     #[test]
     fn send_plain_uses_send_keys_literal_then_enter() {
         let t = tmux();
-        t.send(&target(Kind::Claude, "%5"), "hello world").unwrap();
+        t.send(&target(Kind::claude(), "%5"), "hello world").unwrap();
         assert_eq!(
             t.runner().calls(),
             vec![
@@ -565,6 +564,40 @@ mod tests {
     }
 
     #[test]
+    fn send_to_opencode_agent_pastes_without_sniffing() {
+        let t = tmux();
+        t.send(&target(Kind::agent("opencode"), "%5"), "hi\nthere").unwrap();
+        assert_eq!(
+            t.runner().calls(),
+            vec![
+                sv(&["tmux", "set-buffer", "--", "hi\nthere"]),
+                sv(&["tmux", "paste-buffer", "-p", "-t", "%5"]),
+                sv(&["tmux", "send-keys", "-t", "%5", "Enter"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_codex_trust_dialog_errors_without_typing() {
+        let t = tmux();
+        t.runner().push_ok(""); // respawn-pane
+        t.runner().push_ok("codex\n");
+        t.runner().push_ok("You are in /x\n\nDo you trust the contents of this directory?\n1. Yes, continue\n");
+        let p = crate::agents::builtin("codex");
+        let e = t.start_agent("%5", "cx", p, &bypass(true)).unwrap_err();
+        let m = format!("{e:#}");
+        assert!(m.contains("Codex CLI in pane %5 is waiting for you to accept the folder-trust prompt"), "{m}");
+        assert!(m.contains("colony register cx %5"), "{m}");
+        assert_eq!(
+            t.runner().calls()[0],
+            sv(&["tmux", "respawn-pane", "-k", "-t", "%5", "zsh -c 'codex --dangerously-bypass-approvals-and-sandbox; exec zsh'"])
+        );
+        assert!(!t.runner().calls().iter().any(|c| c.contains(&"send-keys".to_string())));
+        // The same screen is not a dialog for Claude: it is just not ready.
+        assert_eq!(crate::agents::builtin("claude").dialog("do you trust the contents of this directory?"), None);
+    }
+
+    #[test]
     fn send_shell_without_opencode_uses_literal_keys() {
         let t = tmux();
         t.runner().push_ok("user@host $ \n"); // capture-pane
@@ -578,7 +611,7 @@ mod tests {
     fn read_limits_to_n_lines() {
         let t = tmux();
         t.runner().push_ok("1\n2\n3\n4\n5\n\n\n");
-        assert_eq!(t.read(&target(Kind::Claude, "%5"), 2).unwrap(), "4\n5");
+        assert_eq!(t.read(&target(Kind::claude(), "%5"), 2).unwrap(), "4\n5");
         assert_eq!(
             t.runner().calls(),
             vec![sv(&["tmux", "capture-pane", "-p", "-t", "%5", "-S", "-2"])]
@@ -589,7 +622,7 @@ mod tests {
     fn wait_is_herdr_only() {
         let t = tmux();
         let err = t
-            .wait(&target(Kind::Claude, "%5"), AgentState::Idle, Duration::from_secs(1))
+            .wait(&target(Kind::claude(), "%5"), AgentState::Idle, Duration::from_secs(1))
             .unwrap_err();
         assert_eq!(err.to_string(), "herdr only");
         assert!(matches!(err.downcast_ref::<BackendError>(), Some(BackendError::HerdrOnly)));
@@ -598,7 +631,7 @@ mod tests {
     #[test]
     fn agent_status_is_none() {
         let t = tmux();
-        assert_eq!(t.agent_status(&target(Kind::Claude, "%5")).unwrap(), None);
+        assert_eq!(t.agent_status(&target(Kind::claude(), "%5")).unwrap(), None);
         assert!(t.runner().calls().is_empty());
     }
 
@@ -638,7 +671,7 @@ mod tests {
     fn tmux_send_passes_tricky_text_verbatim() {
         let text = "-x \"q\" $HOME `id`\nline2";
         let t = tmux();
-        t.send(&target(Kind::Claude, "%5"), text).unwrap();
+        t.send(&target(Kind::claude(), "%5"), text).unwrap();
         let call = &t.runner().calls()[0];
         assert_eq!(call.last().unwrap(), text);
         // `--` comes right before the text so a leading `-` is not a flag.

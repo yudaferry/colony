@@ -35,18 +35,23 @@ pub enum Cmd {
         /// Pane id (default: current pane)
         pane_id: Option<String>,
     },
-    /// Open a new pane; with a command, run it; `claude` starts a Claude session
+    /// Open a new pane; an agent profile (`claude`, `opencode`, `codex`, ...) starts that
+    /// coding agent, any other command just runs
     Spawn {
-        /// Command to run (`claude`, `opencode`, ...); none opens a shell
+        /// Agent profile or command to run; none opens a shell
         cmd: Option<String>,
-        /// Colony name for the new pane (required for `claude`)
+        /// Colony name for the new pane (required for an agent)
         name: Option<String>,
         /// Working directory of the new pane
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Start Claude with --dangerously-skip-permissions
+        /// Skip the agent's permission prompts (its profile's bypass flag, e.g. Claude
+        /// --dangerously-skip-permissions, OpenCode --auto)
         #[arg(long)]
         bypass: bool,
+        /// Model for the agent (its profile's model flag, e.g. --model M)
+        #[arg(long)]
+        model: Option<String>,
         /// Plain split of the current pane in this direction (default: 50% right
         /// column, later panes stacked below it with equal heights)
         #[arg(long)]
@@ -54,6 +59,18 @@ pub enum Cmd {
     },
     /// Open a new shell pane (alias for `spawn` with no command)
     Split,
+    /// List agent profiles (built-in and ~/.colony/agents.json), installed and verified
+    Agents,
+    /// Install the colony skill for agents that do not see it yet
+    SetupAgents {
+        /// Only this agent profile
+        #[arg(long)]
+        agent: Option<String>,
+        /// Also append a short colony section to each profile's rules file, only when
+        /// that file already exists (never creates one)
+        #[arg(long)]
+        rules: bool,
+    },
     /// Send a message to a pane
     Send {
         /// Message text
@@ -252,6 +269,16 @@ pub enum TgCmd {
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
     },
+    /// Hand a phone request to another session, which then answers the phone directly
+    Forward {
+        /// Reply id from the message envelope
+        reply_id: String,
+        /// Target name or pane id
+        target: String,
+        /// Message for the target
+        #[arg(allow_hyphen_values = true)]
+        message: String,
+    },
     /// Run the bot loop
     Run,
 }
@@ -267,7 +294,7 @@ mod tests {
     #[test]
     fn spawn_no_args_is_shell() {
         match parse(&["colony", "spawn"]).cmd.unwrap() {
-            Cmd::Spawn { cmd, name, cwd, bypass, direction } => {
+            Cmd::Spawn { cmd, name, cwd, bypass, direction, .. } => {
                 assert_eq!(cmd, None);
                 assert_eq!(name, None);
                 assert_eq!(cwd, None);
@@ -290,6 +317,26 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn spawn_model_and_setup_agents_parse() {
+        match parse(&["colony", "spawn", "opencode", "oc", "--model", "openai/gpt-x", "--bypass"]).cmd.unwrap() {
+            Cmd::Spawn { cmd, model, bypass, .. } => {
+                assert_eq!(cmd.as_deref(), Some("opencode"));
+                assert_eq!(model.as_deref(), Some("openai/gpt-x"));
+                assert!(bypass);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["colony", "setup-agents", "--agent", "codex", "--rules"]).cmd.unwrap() {
+            Cmd::SetupAgents { agent, rules } => {
+                assert_eq!(agent.as_deref(), Some("codex"));
+                assert!(rules);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(parse(&["colony", "agents"]).cmd.unwrap(), Cmd::Agents));
     }
 
     #[test]
@@ -411,6 +458,17 @@ mod tests {
             Cmd::Telegram { cmd: TgCmd::Connect { new_pane, .. } } => assert!(new_pane),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn telegram_forward_args() {
+        match parse(&["colony", "telegram", "forward", "k3f9qa", "test2", "do X"]).cmd.unwrap() {
+            Cmd::Telegram { cmd: TgCmd::Forward { reply_id, target, message } } => {
+                assert_eq!((reply_id.as_str(), target.as_str(), message.as_str()), ("k3f9qa", "test2", "do X"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["colony", "telegram", "forward", "k3f9qa", "test2"]).is_err());
     }
 
     #[test]

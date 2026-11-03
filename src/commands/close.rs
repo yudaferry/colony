@@ -48,7 +48,7 @@ mod tests {
     fn close_by_name_kills_and_unregisters() {
         let h = Harness::herdr();
         h.backends.herdr.add_pane("w1:p2", None);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         let out = close(&h.ctx(), "bo").unwrap();
         assert_eq!(out, "Closed: bo (w1:p2)");
         assert!(h.backends.herdr.log.borrow().contains(&"close w1:p2".to_string()));
@@ -59,7 +59,7 @@ mod tests {
     fn close_by_raw_id_removes_all_names_on_pane() {
         let h = Harness::herdr();
         h.backends.herdr.add_pane("w1:p2", None);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         // a second name on the same pane, written directly (insert would drop "bo")
         let mut extra = h.names().get("bo").unwrap().clone();
         extra.kind = Kind::Shell;
@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn close_logged() {
         let h = Harness::herdr();
-        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::claude());
         close(&h.ctx(), "bo").unwrap();
         let log = h.log_text();
         assert!(log.contains("CLOSE target=bo pane=w1:p1"), "{log}");

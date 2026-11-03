@@ -29,7 +29,7 @@ pub fn resolve(arg: &str, names: &Names) -> Result<PaneRef> {
             backend: e.backend,
             pane_id: e.pane_id.clone(),
             name: Some(arg.to_lowercase()),
-            kind: e.kind,
+            kind: e.kind.clone(),
         });
     }
     let backend = if is_tmux_id(arg) {
@@ -49,7 +49,7 @@ pub fn resolve(arg: &str, names: &Names) -> Result<PaneRef> {
             backend,
             pane_id: arg.to_string(),
             name: Some(name.to_string()),
-            kind: e.kind,
+            kind: e.kind.clone(),
         });
     }
     Ok(PaneRef {
@@ -80,12 +80,12 @@ mod tests {
     #[test]
     fn name_uses_stored_backend() {
         let mut n = Names::default();
-        n.insert("Worker", entry(BackendKind::Tmux, "%4", Kind::Claude));
+        n.insert("Worker", entry(BackendKind::Tmux, "%4", Kind::claude()));
         let r = resolve("worker", &n).unwrap();
         assert_eq!(r.backend, BackendKind::Tmux);
         assert_eq!(r.pane_id, "%4");
         assert_eq!(r.name.as_deref(), Some("worker"));
-        assert_eq!(r.kind, Kind::Claude);
+        assert_eq!(r.kind, Kind::claude());
     }
 
     #[test]
@@ -110,9 +110,9 @@ mod tests {
     #[test]
     fn raw_id_known_to_names_takes_its_kind() {
         let mut n = Names::default();
-        n.insert("bo", entry(BackendKind::Herdr, "w8:p2", Kind::Claude));
+        n.insert("bo", entry(BackendKind::Herdr, "w8:p2", Kind::claude()));
         let r = resolve("w8:p2", &n).unwrap();
-        assert_eq!(r.kind, Kind::Claude);
+        assert_eq!(r.kind, Kind::claude());
         assert_eq!(r.name.as_deref(), Some("bo"));
     }
 

@@ -3,7 +3,6 @@
 
 use super::api::{CAPTION_LIMIT, FileKind, TelegramApi};
 use super::format::{send_markdown, sender_header, to_chunks};
-use crate::discover::discover;
 use crate::backend::{Direction, detect_env};
 use crate::commands::log;
 use crate::ctx::Ctx;
@@ -120,6 +119,21 @@ pub fn reply_with(
     Ok(format!("Sent to Telegram (reply id {reply_id})"))
 }
 
+/// `colony telegram forward <id> <target> <message>`: same as
+/// `colony send <message> <target> --from telegram:<id>`, after checking the id and the target.
+pub fn forward(ctx: &Ctx, reply_id: &str, target: &str, message: &str) -> Result<String> {
+    let pending: Pending = ctx.state.read_json(PENDING_FILE)?;
+    if pending.get_valid(reply_id, ctx.clock.now()).is_none() {
+        bail!("reply id {reply_id} unknown or expired (valid 24 h)");
+    }
+    let names: Names = ctx.state.read_json(NAMES_FILE)?;
+    if let Err(e) = crate::discover::resolve(ctx, target, &names) {
+        bail!("unknown target '{target}': {e:#}");
+    }
+    let origin = crate::cli::Origin::Telegram(reply_id.to_string());
+    crate::commands::send::send(ctx, message, target, false, Some(&origin))
+}
+
 /// Sends the file with the sender header and the text as caption. A text that does not fit the
 /// caption limit goes out as normal messages after a header-only caption.
 fn send_attachment(
@@ -166,23 +180,14 @@ fn send_attachment(
 fn sender_name(ctx: &Ctx, names: &Names, target: &str) -> (String, String) {
     let fallback = if target.trim().is_empty() { "colony" } else { target };
     let fb = || (fallback.to_string(), target.trim().to_string());
-    let Ok(kind) = detect_env(ctx.env) else {
-        return fb();
-    };
-    let backend = ctx.backends.get(kind);
-    let Ok(pane) = backend.current_pane() else {
-        return fb();
-    };
-    if let Some(n) = names.name_of_pane(kind, &pane) {
-        return (n.to_string(), n.to_string());
+    match crate::discover::caller(ctx, names) {
+        Some(c) => {
+            let shown = c.name.unwrap_or_else(|| c.pane_id.clone());
+            let to = c.reply_to.unwrap_or(c.pane_id);
+            (shown, to)
+        }
+        None => fb(),
     }
-    let found = backend.list_panes().ok().and_then(|ps| {
-        let all = discover(ctx, kind, &ps, names);
-        let d = all.iter().find(|d| d.pane_id == pane)?;
-        let unique = all.iter().filter(|o| o.name == d.name).count() == 1;
-        Some((d.name.clone(), if unique { d.name.clone() } else { d.pane_id.clone() }))
-    });
-    found.unwrap_or_else(|| (pane.clone(), pane))
 }
 
 /// Bot id is the part of the token before `:`.
@@ -498,7 +503,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(1));
-        h.add_name("bo-server", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo-server", BackendKind::Herdr, "w1:p1", Kind::claude());
         let api = FakeTelegram::new();
         reply(&h.ctx(), &api, "k3f9qa", "**ok** done").unwrap();
         assert_eq!(
@@ -529,6 +534,18 @@ mod tests {
     }
 
     #[test]
+    fn header_uses_discovered_opencode_name() {
+        let h = Harness::herdr();
+        h.backends.herdr.panes.borrow_mut().clear();
+        h.backends.herdr.add_agent("w1:p1", "opencode", crate::backend::AgentState::Working, Some("OC | oc-api"));
+        connected(&h);
+        add_pending(&h, "k3f9qa", Duration::minutes(1));
+        let api = FakeTelegram::new();
+        reply(&h.ctx(), &api, "k3f9qa", "hi").unwrap();
+        assert_eq!(api.sent.borrow()[0].1, format!("{}hi", hdr_html("OC-API")));
+    }
+
+    #[test]
     fn header_falls_back_to_pending_target_then_colony() {
         let h = Harness::new(&[]);
         connected(&h);
@@ -544,7 +561,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(1));
-        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::claude());
         let api = FakeTelegram::new();
         let text = (0..1500).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
         reply(&h.ctx(), &api, "k3f9qa", &text).unwrap();
@@ -560,7 +577,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(1));
-        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::claude());
         let api = FakeTelegram::new();
         api.reject_html.set(true);
         reply(&h.ctx(), &api, "k3f9qa", "**x**").unwrap();
@@ -572,7 +589,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(1));
-        h.add_name("a<b>&**c", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("a<b>&**c", BackendKind::Herdr, "w1:p1", Kind::claude());
         let api = FakeTelegram::new();
         reply(&h.ctx(), &api, "k3f9qa", "hi").unwrap();
         let m = &api.sent.borrow()[0].1;
@@ -591,7 +608,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(1));
-        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p1", Kind::claude());
         h
     }
 
@@ -735,7 +752,7 @@ mod tests {
         let h = Harness::herdr();
         connected(&h);
         add_pending(&h, "k3f9qa", Duration::minutes(5));
-        h.add_name("bo-server", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("bo-server", BackendKind::Herdr, "w1:p1", Kind::claude());
         let api = FakeTelegram::new();
         reply(&h.ctx(), &api, "k3f9qa", &"a".repeat(10_000)).unwrap();
         let ids: Vec<i64> = api.ids.borrow().iter().map(|(id, _, _)| *id).collect();
@@ -800,6 +817,43 @@ mod tests {
         let err = reply(&h.ctx(), &api, "nope00", "x").unwrap_err().to_string();
         assert!(err.contains("reply id nope00 unknown or expired (valid 24 h)"), "{err}");
         assert!(api.sent.borrow().is_empty());
+    }
+
+    fn herdr_with_bo() -> Harness {
+        let h = Harness::herdr();
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", crate::backend::Kind::claude());
+        h
+    }
+
+    #[test]
+    fn forward_delivers_telegram_envelope_with_same_id() {
+        let h = herdr_with_bo();
+        add_pending(&h, "k3f9qa", Duration::hours(1));
+        let out = forward(&h.ctx(), "k3f9qa", "bo", "check X").unwrap();
+        assert!(out.contains("Sent to bo"), "{out}");
+        let want = format!("send w1:p2 {}", crate::envelope::telegram("k3f9qa", "check X"));
+        assert_eq!(h.backends.herdr.sends(), vec![want]);
+        assert!(h.log_text().contains("from=telegram:k3f9qa to=bo"), "{}", h.log_text());
+    }
+
+    #[test]
+    fn forward_expired_or_unknown_id_errors_and_sends_nothing() {
+        let h = herdr_with_bo();
+        add_pending(&h, "k3f9qa", Duration::hours(25));
+        for id in ["k3f9qa", "nope00"] {
+            let err = forward(&h.ctx(), id, "bo", "x").unwrap_err().to_string();
+            assert!(err.contains(&format!("reply id {id} unknown or expired (valid 24 h)")), "{err}");
+        }
+        assert!(h.backends.herdr.sends().is_empty());
+    }
+
+    #[test]
+    fn forward_unknown_target_errors_and_sends_nothing() {
+        let h = herdr_with_bo();
+        add_pending(&h, "k3f9qa", Duration::hours(1));
+        let err = forward(&h.ctx(), "k3f9qa", "ghost", "x").unwrap_err().to_string();
+        assert!(err.contains("unknown target 'ghost'"), "{err}");
+        assert!(h.backends.herdr.sends().is_empty());
     }
 
     #[test]

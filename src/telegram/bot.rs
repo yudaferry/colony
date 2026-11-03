@@ -19,7 +19,7 @@ use crate::discover::resolve;
 use crate::state::names::{NAMES_FILE, Names};
 use crate::state::pending::{PENDING_FILE, Pending};
 use crate::state::sent::{SENT_FILE, Sent};
-use crate::state::telegram::{TELEGRAM_FILE, TELEGRAM_MODE, TelegramConfig};
+use crate::state::telegram::{TELEGRAM_FILE, TELEGRAM_MODE, TelegramConfig, WAITING_TTL_SECS, Waiting};
 use crate::time::wib_secs;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -48,6 +48,10 @@ pub struct CallbackReply {
 
 const ICON_SENT: &str = "\u{1f4e8}";
 const ICON_FILE: &str = "\u{1f4ce}";
+const USE_PREFIX: &str = "use:";
+/// Buttons under a message that waits for a session; distinct from `/use` taps.
+const PICK_PREFIX: &str = "pick:";
+const NO_SESSION_PROMPT: &str = "\u{2753} no session selected \u{2014} choose a session:";
 const USE_PROMPT: &str = "\u{1f3af} Choose default session:";
 /// Telegram's limit for `callback_data`.
 const CALLBACK_MAX: usize = 64;
@@ -222,17 +226,26 @@ fn cmd_use(ctx: &Ctx, args: &str) -> Result<String> {
 
 /// `callback_data` of a session button: `use:<pane id>`, or `use:#<index>` when the
 /// pane id would not fit Telegram's 64 bytes.
-fn button_data(row: &ListRow, index: usize) -> String {
-    let d = format!("use:{}", row.pane_id);
-    if d.len() <= CALLBACK_MAX { d } else { format!("use:#{index}") }
+fn button_data(prefix: &str, row: &ListRow, index: usize) -> String {
+    let d = format!("{prefix}{}", row.pane_id);
+    if d.len() <= CALLBACK_MAX { d } else { format!("{prefix}#{index}") }
 }
 
 /// The `/use` keyboard: one button per session (status dot + name, the default
 /// marked with a check). No "off" button; `/use off` clears by typing.
 fn use_keyboard(ctx: &Ctx) -> Result<Value> {
     let cfg: TelegramConfig = ctx.state.read_json(TELEGRAM_FILE)?;
-    let current = cfg.receiver.as_deref().map(str::to_lowercase);
-    let mut rows: Vec<Value> = list_rows(ctx)?
+    session_keyboard(ctx, USE_PREFIX, cfg.receiver.as_deref())
+}
+
+/// The keyboard for a message that waits for a session: same buttons, no check mark.
+fn choose_keyboard(ctx: &Ctx) -> Result<Value> {
+    session_keyboard(ctx, PICK_PREFIX, None)
+}
+
+fn session_keyboard(ctx: &Ctx, prefix: &str, current: Option<&str>) -> Result<Value> {
+    let current = current.map(str::to_lowercase);
+    let rows: Vec<Value> = list_rows(ctx)?
         .iter()
         .enumerate()
         .map(|(i, r)| {
@@ -240,7 +253,7 @@ fn use_keyboard(ctx: &Ctx) -> Result<Value> {
                 .as_deref()
                 .is_some_and(|c| c == r.name.to_lowercase() || c == r.pane_id.to_lowercase());
             let label = format!("{}{} {}", if is_default { "\u{2705} " } else { "" }, status_dot(&r.status), r.name);
-            json!([{ "text": label, "callback_data": button_data(r, i) }])
+            json!([{ "text": label, "callback_data": button_data(prefix, r, i) }])
         })
         .collect();
     Ok(json!({ "inline_keyboard": rows }))
@@ -265,7 +278,10 @@ pub fn handle_callback(ctx: &Ctx, u: &Update) -> Result<Option<CallbackReply>> {
     if cfg.locked_chat_id.is_some_and(|c| c != msg.chat.id) {
         return Ok(None);
     }
-    let Some(data) = cq.data.as_deref().and_then(|d| d.strip_prefix("use:")) else {
+    if let Some(data) = cq.data.as_deref().and_then(|d| d.strip_prefix(PICK_PREFIX)) {
+        return Ok(Some(handle_pick(ctx, cq, msg, data)?));
+    }
+    let Some(data) = cq.data.as_deref().and_then(|d| d.strip_prefix(USE_PREFIX)) else {
         return Ok(None);
     };
     // `done` is the final text of the tapped message once the default changed.
@@ -282,26 +298,89 @@ pub fn handle_callback(ctx: &Ctx, u: &Update) -> Result<Option<CallbackReply>> {
 /// Applies a session button; returns the toast and, when the default changed, the
 /// text the tapped message becomes.
 fn pick(ctx: &Ctx, data: &str) -> Result<(String, Option<String>)> {
-    let rows = list_rows(ctx)?;
-    let row = match data.strip_prefix('#') {
-        Some(i) => i.parse::<usize>().ok().and_then(|i| rows.get(i)),
-        None => rows.iter().find(|r| r.pane_id == data),
-    };
-    let Some(row) = row else {
+    let Some(row) = button_row(ctx, data)? else {
         return Ok(("\u{26a0}\u{fe0f} session gone".to_string(), None));
     };
-    // The name, as `/use <name>` would; a discovered name shared by several
-    // sessions is not usable, then the pane id is.
+    Ok(match make_default(ctx, &row)? {
+        Ok(lname) => (format!("\u{1f3af} {lname}"), Some(format!("\u{1f3af} Default session: {lname}"))),
+        Err(msg) => (msg, None),
+    })
+}
+
+/// The live session a button's data (`<pane id>` or `#<index>`) names.
+fn button_row(ctx: &Ctx, data: &str) -> Result<Option<ListRow>> {
+    let mut rows = list_rows(ctx)?;
+    let i = match data.strip_prefix('#') {
+        Some(i) => i.parse::<usize>().ok().filter(|i| *i < rows.len()),
+        None => rows.iter().position(|r| r.pane_id == data),
+    };
+    Ok(i.map(|i| rows.swap_remove(i)))
+}
+
+/// Makes `row` the default: its name, as `/use <name>` would; a discovered name shared
+/// by several sessions is not usable, then the pane id is.
+fn make_default(ctx: &Ctx, row: &ListRow) -> Result<std::result::Result<String, String>> {
     let mut last = String::new();
     for arg in [row.name.as_str(), row.pane_id.as_str()] {
         match set_default(ctx, arg)? {
-            Ok(lname) => {
-                return Ok((format!("\u{1f3af} {lname}"), Some(format!("\u{1f3af} Default session: {lname}"))));
-            }
+            Ok(lname) => return Ok(Ok(lname)),
             Err(msg) => last = msg,
         }
     }
-    Ok((last, None))
+    Ok(Err(last))
+}
+
+/// A tap on a "choose a session" button: the session becomes the default and the
+/// waiting message (if still there) goes to it.
+fn handle_pick(ctx: &Ctx, cq: &CallbackQuery, msg: &Message, data: &str) -> Result<CallbackReply> {
+    let chat = msg.chat.id;
+    let row = match button_row(ctx, data)? {
+        Some(r) => r,
+        None => return pick_refresh(ctx, cq, msg, "\u{26a0}\u{fe0f} session gone".to_string()),
+    };
+    let lname = match make_default(ctx, &row)? {
+        Ok(n) => n,
+        Err(m) => return pick_refresh(ctx, cq, msg, m),
+    };
+    let now = ctx.clock.now().timestamp();
+    let waiting = ctx.state.update_json(TELEGRAM_FILE, TELEGRAM_MODE, |c: &mut TelegramConfig| {
+        Ok(c.waiting.take().filter(|w| now - w.at <= WAITING_TTL_SECS && w.chat_id == chat))
+    })?;
+    let done = match waiting {
+        None => format!("\u{1f3af} Default session: {lname} (no waiting message)"),
+        Some(w) => {
+            let icon = if w.attachment.is_some() { ICON_FILE } else { ICON_SENT };
+            let ack = deliver(ctx, (w.chat_id, w.message_id), &lname, &row, &waiting_body(&w), icon)?;
+            let tail = match ack.strip_prefix(&format!("{icon} sent to {lname}")) {
+                Some(rest) => format!("\u{1f4e8} message sent{rest}"),
+                None => ack,
+            };
+            format!("\u{1f3af} Default session: {lname} \u{2014} {tail}")
+        }
+    };
+    Ok(CallbackReply {
+        callback_id: cq.id.clone(),
+        toast: format!("\u{1f3af} {lname}"),
+        edit: Some((chat, msg.message_id, done, None)),
+    })
+}
+
+/// A failed pick keeps the choose message and its buttons, refreshed.
+fn pick_refresh(ctx: &Ctx, cq: &CallbackQuery, msg: &Message, toast: String) -> Result<CallbackReply> {
+    let text = msg.text.clone().unwrap_or_else(|| NO_SESSION_PROMPT.to_string());
+    Ok(CallbackReply {
+        callback_id: cq.id.clone(),
+        toast,
+        edit: Some((msg.chat.id, msg.message_id, text, Some(choose_keyboard(ctx)?))),
+    })
+}
+
+/// What a waiting message is delivered as.
+fn waiting_body(w: &Waiting) -> String {
+    match &w.attachment {
+        Some(p) => format!("{}\nAttachment: {p}", w.text),
+        None => w.text.clone(),
+    }
 }
 
 /// A changed default turns the tapped message into plain text (no keyboard); a
@@ -324,30 +403,71 @@ fn callback_reply(
     })
 }
 
-fn cmd_plain(ctx: &Ctx, msg: &Message, cfg: &TelegramConfig, text: &str, icon: &str) -> Result<String> {
-    let Some(receiver) = cfg.receiver.as_deref() else {
-        return Ok("\u{2753} no session selected, use /use <name>".to_string());
-    };
-    let Some(row) = find_row(ctx, receiver)? else {
-        return Ok(format!("\u{26a0}\u{fe0f} receiver {receiver} not found, use /use"));
-    };
-    deliver(ctx, src(msg), receiver, &row, text, icon)
+/// Outcome of routing a plain message or attachment.
+enum Routed {
+    /// Answer with this text.
+    Text(String),
+    /// Nothing was delivered; the message waits and this prompt comes with session buttons.
+    Choose(String),
 }
 
-/// Plain text. A swipe-reply to a message `colony telegram reply` sent goes to the
-/// session that sent it (default untouched); any other message, or a
-/// reply to an unknown one, follows the default session.
-fn cmd_reply_or_plain(ctx: &Ctx, msg: &Message, cfg: &TelegramConfig, text: &str, icon: &str) -> Result<String> {
+/// Keeps `body` (and the downloaded `attachment`) as THE message waiting for a session,
+/// replacing any older one.
+fn store_waiting(ctx: &Ctx, msg: &Message, body: &str, attachment: Option<&std::path::Path>) -> Result<()> {
+    let w = Waiting {
+        text: body.to_string(),
+        attachment: attachment.map(|p| p.display().to_string()),
+        message_id: msg.message_id,
+        chat_id: msg.chat.id,
+        at: ctx.clock.now().timestamp(),
+    };
+    ctx.state.update_json(TELEGRAM_FILE, TELEGRAM_MODE, |c: &mut TelegramConfig| {
+        c.waiting = Some(w.clone());
+        Ok(())
+    })
+}
+
+fn closed_prompt(name: &str) -> String {
+    format!("\u{26a0}\u{fe0f} {} is closed \u{2014} choose a session:", name.to_lowercase())
+}
+
+/// Plain text or attachment (`body` = text or caption). A swipe-reply to a message
+/// `colony telegram reply` sent goes to the session that sent it (default untouched); any
+/// other message follows the default session. When that session is gone, or no default is
+/// set, nothing is delivered: the message waits and the user picks a session.
+fn route(
+    ctx: &Ctx,
+    msg: &Message,
+    cfg: &TelegramConfig,
+    body: &str,
+    attachment: Option<&std::path::Path>,
+    icon: &str,
+) -> Result<Routed> {
+    let text = match attachment {
+        Some(p) => format!("{body}\nAttachment: {}", p.display()),
+        None => body.to_string(),
+    };
     if let Some(r) = &msg.reply_to_message {
         let sent: Sent = ctx.state.read_json(SENT_FILE)?;
         if let Some(target) = sent.target_of(msg.chat.id, r.message_id, ctx.clock.now()) {
             let Some(row) = find_row(ctx, target)? else {
-                return Ok(format!("\u{26a0}\u{fe0f} no session named {}", target.to_lowercase()));
+                store_waiting(ctx, msg, body, attachment)?;
+                return Ok(Routed::Choose(closed_prompt(target)));
             };
-            return deliver(ctx, src(msg), &target.to_lowercase(), &row, text, icon);
+            return Ok(Routed::Text(deliver(ctx, src(msg), &target.to_lowercase(), &row, &text, icon)?));
         }
     }
-    cmd_plain(ctx, msg, cfg, text, icon)
+    let Some(receiver) = cfg.receiver.as_deref() else {
+        store_waiting(ctx, msg, body, attachment)?;
+        return Ok(Routed::Choose(NO_SESSION_PROMPT.to_string()));
+    };
+    let Some(row) = find_row(ctx, receiver)? else {
+        // The default is gone: forget it (the pinned bar follows), keep the message.
+        clear_default(ctx)?;
+        store_waiting(ctx, msg, body, attachment)?;
+        return Ok(Routed::Choose(closed_prompt(receiver)));
+    };
+    Ok(Routed::Text(deliver(ctx, src(msg), receiver, &row, &text, icon)?))
 }
 
 /// Result of the checks every message from the phone passes first.
@@ -448,7 +568,14 @@ pub fn handle_update(ctx: &Ctx, u: &Update) -> Result<Option<BotReply>> {
     } else if trimmed.is_empty() {
         return Ok(None);
     } else {
-        cmd_reply_or_plain(ctx, msg, &cfg, trimmed, ICON_SENT)?
+        match route(ctx, msg, &cfg, trimmed, None, ICON_SENT)? {
+            Routed::Text(t) => t,
+            Routed::Choose(prompt) => {
+                let mut r = say(prompt);
+                r.markup = Some(choose_keyboard(ctx)?);
+                return Ok(Some(r));
+            }
+        }
     };
     Ok(Some(say(reply)))
 }
@@ -476,12 +603,21 @@ pub fn handle_file(ctx: &Ctx, api: &dyn TelegramApi, u: &Update) -> Result<Optio
         }
     };
     let caption = msg.caption.as_deref().map(str::trim).filter(|c| !c.is_empty()).unwrap_or("(no caption)");
-    let text = format!("{caption}\nAttachment: {}", path.display());
-    let reply = cmd_reply_or_plain(ctx, msg, &cfg, &text, ICON_FILE)?;
-    if !reply.starts_with(ICON_FILE) {
-        let _ = std::fs::remove_file(&path);
-    }
-    Ok(Some(say_to(msg, reply)))
+    let reply = match route(ctx, msg, &cfg, caption, Some(&path), ICON_FILE)? {
+        Routed::Text(reply) => {
+            if !reply.starts_with(ICON_FILE) {
+                let _ = std::fs::remove_file(&path);
+            }
+            say_to(msg, reply)
+        }
+        // The file stays: it is part of the waiting message (the inbox cleanup removes it later).
+        Routed::Choose(prompt) => {
+            let mut r = say_to(msg, prompt);
+            r.markup = Some(choose_keyboard(ctx)?);
+            r
+        }
+    };
+    Ok(Some(reply))
 }
 
 /// Sends a reply through `split_message`, `reply_to` on the first chunk only.
@@ -843,7 +979,7 @@ mod tests {
 
     fn session(h: &Harness, name: &str, pane: &str) {
         h.backends.herdr.add_pane(pane, None);
-        h.add_name(name, BackendKind::Herdr, pane, Kind::Claude);
+        h.add_name(name, BackendKind::Herdr, pane, Kind::claude());
     }
 
     fn answer(h: &Harness, u: &Update) -> String {
@@ -1009,7 +1145,7 @@ mod tests {
         let h = Harness::herdr();
         locked(&h);
         set_cfg(&h, |c| c.receiver = Some("gone".to_string()));
-        assert_eq!(answer(&h, &priv_msg("hi")), "\u{26a0}\u{fe0f} receiver gone not found, use /use");
+        assert_eq!(answer(&h, &priv_msg("hi")), "\u{26a0}\u{fe0f} gone is closed \u{2014} choose a session:");
         assert!(pending(&h).0.is_empty());
     }
 
@@ -1017,10 +1153,7 @@ mod tests {
     fn plain_text_no_receiver() {
         let h = Harness::herdr();
         locked(&h);
-        assert_eq!(
-            answer(&h, &priv_msg("hi")),
-            "\u{2753} no session selected, use /use <name>"
-        );
+        assert_eq!(answer(&h, &priv_msg("hi")), "\u{2753} no session selected \u{2014} choose a session:");
     }
 
     #[test]
@@ -1364,7 +1497,7 @@ mod tests {
 
     fn live(h: &Harness, name: &str, pane: &str, st: AgentState) {
         h.backends.herdr.add_pane(pane, Some(("claude", st)));
-        h.add_name(name, BackendKind::Herdr, pane, Kind::Claude);
+        h.add_name(name, BackendKind::Herdr, pane, Kind::claude());
     }
 
     fn buttons(markup: &Value) -> Vec<(String, String)> {
@@ -1536,6 +1669,31 @@ mod tests {
     }
 
     #[test]
+    fn opencode_session_listed_used_and_routed() {
+        let h = Harness::herdr();
+        locked(&h);
+        // an unregistered OpenCode pane, found by discovery
+        h.backends.herdr.add_agent("wE:p1", "opencode", AgentState::Idle, Some("OC | oc-worker"));
+        let t = answer(&h, &priv_msg("/list"));
+        assert!(t.contains("oc-worker - opencode* - idle (herdr wE:p1)"), "{t}");
+        let r = handle_update(&h.ctx(), &priv_msg("/use")).unwrap().unwrap();
+        let b = buttons(r.markup.as_ref().unwrap());
+        assert_eq!(b, vec![("\u{1f7e2} oc-worker".to_string(), "use:wE:p1".to_string())]);
+        assert_eq!(answer(&h, &priv_msg("/use oc-worker")), "\u{1f3af} default session: oc-worker");
+        assert_eq!(answer(&h, &priv_msg("status?")), "\u{1f4e8} sent to oc-worker");
+        let sends = h.backends.herdr.sends();
+        let (id, _) = pending(&h).0.into_iter().next().unwrap();
+        assert_eq!(sends, vec![format!("send wE:p1 {}", crate::envelope::telegram(&id, "status?"))]);
+        // a registered OpenCode session: swipe-reply and busy notice
+        h.backends.herdr.add_agent("w1:p4", "opencode", AgentState::Working, None);
+        h.add_name("oc", BackendKind::Herdr, "w1:p4", Kind::agent("opencode"));
+        record_sent(&h, 600, "oc");
+        let t = answer(&h, &swipe(11, 600, "and now?"));
+        assert!(t.contains("sent to oc") && t.contains("busy"), "{t}");
+        assert!(h.backends.herdr.sends()[1].starts_with("send w1:p4 [COLONY MSG]"));
+    }
+
+    #[test]
     fn swipe_reply_to_busy_sender_says_busy() {
         let h = Harness::herdr();
         locked(&h);
@@ -1566,8 +1724,15 @@ mod tests {
         live(&h, "ca", "w1:p3", AgentState::Idle);
         answer(&h, &priv_msg("/use ca"));
         record_sent(&h, 500, "bo");
-        assert_eq!(answer(&h, &swipe(9, 500, "hi")), "\u{26a0}\u{fe0f} no session named bo");
+        let r = handle_update(&h.ctx(), &swipe(9, 500, "hi")).unwrap().unwrap();
+        assert_eq!(r.text, "\u{26a0}\u{fe0f} bo is closed \u{2014} choose a session:");
+        assert_eq!(buttons(r.markup.as_ref().unwrap()), vec![("\u{1f7e2} ca".to_string(), "pick:w1:p3".to_string())]);
         assert!(h.backends.herdr.sends().is_empty());
+        // The tap delivers to the chosen session and makes it the default.
+        let c = handle_callback(&h.ctx(), &pick_tap(10, "pick:w1:p3")).unwrap().unwrap();
+        assert!(c.edit.unwrap().2.ends_with("ca \u{2014} \u{1f4e8} message sent"));
+        assert_eq!(h.backends.herdr.sends().len(), 1);
+        assert_eq!(pending(&h).0.values().next().unwrap().message_id, 9);
     }
 
     #[test]
@@ -1580,7 +1745,7 @@ mod tests {
         assert!(t.contains("ghost"), "{t}");
         assert_eq!(receiver_of(&h).as_deref(), Some("bo"));
         // A registered name whose pane is gone is refused too.
-        h.add_name("dead", BackendKind::Herdr, "w1:p77", Kind::Claude);
+        h.add_name("dead", BackendKind::Herdr, "w1:p77", Kind::claude());
         assert_eq!(answer(&h, &priv_msg("/use dead")), "\u{26a0}\u{fe0f} no session named dead");
         assert_eq!(receiver_of(&h).as_deref(), Some("bo"));
     }
@@ -1634,10 +1799,7 @@ mod tests {
         assert_eq!(answer(&h, &priv_msg("and you?")), "\u{1f4e8} sent to bo");
         assert!(h.backends.herdr.sends()[1].starts_with("send w1:p2 "));
         answer(&h, &priv_msg("/use off"));
-        assert_eq!(
-            answer(&h, &priv_msg("hi")),
-            "\u{2753} no session selected, use /use <name>"
-        );
+        assert_eq!(answer(&h, &priv_msg("hi")), "\u{2753} no session selected \u{2014} choose a session:");
         assert_eq!(h.backends.herdr.sends().len(), 2);
     }
 
@@ -1650,7 +1812,7 @@ mod tests {
         let h = Harness::herdr();
         locked(&h);
         working(&h, "w1:p2", AgentState::Working);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         let want = "\u{1f4e8} sent to bo (\u{23f3} busy \u{2014} it will answer after its current task)";
         answer(&h, &priv_msg("/use bo"));
         assert_eq!(answer(&h, &priv_msg("plain")), want);
@@ -1663,11 +1825,11 @@ mod tests {
         let h = Harness::herdr();
         locked(&h);
         working(&h, "w1:p2", AgentState::Idle);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         answer(&h, &priv_msg("/use bo"));
         assert_eq!(answer(&h, &priv_msg("hi")), "\u{1f4e8} sent to bo");
         h.backends.tmux.add_pane("%5", None);
-        h.add_name("tw", BackendKind::Tmux, "%5", Kind::Claude);
+        h.add_name("tw", BackendKind::Tmux, "%5", Kind::claude());
         answer(&h, &priv_msg("/use tw"));
         assert_eq!(answer(&h, &priv_msg("hi")), "\u{1f4e8} sent to tw");
     }
@@ -1677,7 +1839,7 @@ mod tests {
         let h = Harness::herdr();
         locked(&h);
         working(&h, "w1:p2", AgentState::Blocked);
-        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::Claude);
+        h.add_name("bo", BackendKind::Herdr, "w1:p2", Kind::claude());
         answer(&h, &priv_msg("/use bo"));
         assert_eq!(
             answer(&h, &priv_msg("plain")),
@@ -1994,7 +2156,8 @@ mod tests {
         let u = file_msg(9, |m| m.document = Some(fref("d1")));
         let r = handle_file(&h.ctx(), &api, &u).unwrap().unwrap();
         assert!(r.text.starts_with("\u{2753} no session selected"), "{}", r.text);
-        assert!(inbox_files(&h).is_empty());
+        // The file is kept: it belongs to the waiting message.
+        assert_eq!(inbox_files(&h).len(), 1);
         assert!(pending(&h).0.is_empty());
     }
 
@@ -2083,5 +2246,140 @@ mod tests {
     fn menu_has_only_list_and_use() {
         let names: Vec<&str> = BOT_COMMANDS.iter().map(|(c, _)| *c).collect();
         assert_eq!(names, vec!["list", "use"]);
+    }
+
+    fn pick_tap(id: i64, data: &str) -> Update {
+        let mut u = tap(id, 42, "private", data);
+        u.callback_query.as_mut().unwrap().message.as_mut().unwrap().text =
+            Some("\u{2753} no session selected \u{2014} choose a session:".to_string());
+        u
+    }
+
+    fn waiting_of(h: &Harness) -> Option<Waiting> {
+        h.state.read_json::<TelegramConfig>(TELEGRAM_FILE).unwrap().waiting
+    }
+
+    #[test]
+    fn default_gone_clears_it_shows_buttons_and_delivers_nothing() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Idle);
+        set_cfg(&h, |c| c.receiver = Some("old".to_string()));
+        let api = FakeTelegram::new();
+        run_updates(&h, &api, vec![priv_msg("hello")]);
+        assert_eq!(receiver_of(&h), None);
+        assert!(h.backends.herdr.sends().is_empty());
+        assert!(pending(&h).0.is_empty());
+        let kb = api.keyboards.borrow();
+        assert_eq!(kb.len(), 1);
+        assert_eq!(kb[0].1, "\u{26a0}\u{fe0f} old is closed \u{2014} choose a session:");
+        let b = buttons(&kb[0].2);
+        assert_eq!(b, vec![("\u{1f7e2} bo".to_string(), "pick:w1:p2".to_string())]);
+        assert!(b[0].1.len() <= 64);
+        assert!(api.sent.borrow().iter().any(|m| m.1 == "\u{1f4cc} CURRENT SESSION: none"));
+        let w = waiting_of(&h).unwrap();
+        assert_eq!((w.text.as_str(), w.message_id, w.chat_id, w.attachment), ("hello", 5, 42, None));
+        let mode = std::fs::metadata(h.state.path(TELEGRAM_FILE)).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+    }
+
+    #[test]
+    fn tap_sets_default_and_delivers_waiting_message_with_original_id() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Working);
+        let api = FakeTelegram::new();
+        let mut m = priv_msg("hello");
+        m.message.as_mut().unwrap().message_id = 31;
+        run_updates(&h, &api, vec![m]);
+        run_updates(&h, &api, vec![pick_tap(2, "pick:w1:p2")]);
+        assert_eq!(receiver_of(&h).as_deref(), Some("bo"));
+        let sends = h.backends.herdr.sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].contains("From: telegram (reply-id "), "{sends:?}");
+        assert!(sends[0].contains("Message: hello"), "{sends:?}");
+        let p = pending(&h);
+        assert_eq!(p.0.len(), 1);
+        assert_eq!(p.0.values().next().unwrap().message_id, 31);
+        assert_eq!(waiting_of(&h), None);
+        let te = api.text_edits.borrow();
+        assert_eq!(
+            te.last().unwrap().2,
+            "\u{1f3af} Default session: bo \u{2014} \u{1f4e8} message sent (\u{23f3} busy \u{2014} it will answer after its current task)"
+        );
+        assert!(api.sent.borrow().iter().any(|m| m.1 == "\u{1f4cc} CURRENT SESSION: BO"));
+    }
+
+    #[test]
+    fn attachment_waiting_message_is_delivered_with_attachment_line() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Idle);
+        let api = FakeTelegram::new();
+        api.add_download("d1", "documents/file_5.txt", b"x");
+        let u = file_msg(9, |m| {
+            m.document = Some(fref("d1"));
+            m.caption = Some("look".to_string());
+        });
+        api.updates.borrow_mut().push_back(vec![u]);
+        let mut off = 0;
+        run_once(&h.ctx(), &api, &mut off).unwrap();
+        assert_eq!(api.keyboards.borrow().len(), 1);
+        assert!(h.backends.herdr.sends().is_empty());
+        let files = inbox_files(&h);
+        assert_eq!(files.len(), 1);
+        run_updates(&h, &api, vec![pick_tap(2, "pick:w1:p2")]);
+        let sends = h.backends.herdr.sends();
+        assert!(sends[0].contains(&format!("Message: look\nAttachment: {}\n", files[0].display())), "{sends:?}");
+        assert_eq!(pending(&h).0.values().next().unwrap().message_id, 9);
+        assert!(api.text_edits.borrow().last().unwrap().2.ends_with("bo \u{2014} \u{1f4e8} message sent"));
+    }
+
+    #[test]
+    fn expired_waiting_message_only_sets_default() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Idle);
+        answer(&h, &priv_msg("hello"));
+        let at = h.ctx().clock.now().timestamp() - WAITING_TTL_SECS - 1;
+        set_cfg(&h, |c| c.waiting.as_mut().unwrap().at = at);
+        let r = handle_callback(&h.ctx(), &pick_tap(2, "pick:w1:p2")).unwrap().unwrap();
+        assert_eq!(r.edit.unwrap().2, "\u{1f3af} Default session: bo (no waiting message)");
+        assert_eq!(receiver_of(&h).as_deref(), Some("bo"));
+        assert!(h.backends.herdr.sends().is_empty());
+    }
+
+    #[test]
+    fn newer_waiting_message_replaces_older() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Idle);
+        answer(&h, &priv_msg("first"));
+        answer(&h, &upd(6, 42, 42, "private", "second"));
+        assert_eq!(waiting_of(&h).unwrap().text, "second");
+        handle_callback(&h.ctx(), &pick_tap(7, "pick:w1:p2")).unwrap().unwrap();
+        let sends = h.backends.herdr.sends();
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].contains("Message: second") && !sends[0].contains("Message: first"), "{sends:?}");
+        let r = handle_callback(&h.ctx(), &pick_tap(8, "pick:w1:p2")).unwrap().unwrap();
+        assert!(r.edit.unwrap().2.ends_with("(no waiting message)"));
+        assert_eq!(h.backends.herdr.sends().len(), 1);
+    }
+
+    #[test]
+    fn no_default_set_shows_buttons_and_pick_of_vanished_session_refreshes() {
+        let h = Harness::herdr();
+        locked(&h);
+        live(&h, "bo", "w1:p2", AgentState::Idle);
+        let r = handle_update(&h.ctx(), &priv_msg("hi")).unwrap().unwrap();
+        assert_eq!(r.text, "\u{2753} no session selected \u{2014} choose a session:");
+        assert!(r.markup.is_some());
+        let c = handle_callback(&h.ctx(), &pick_tap(2, "pick:w1:p9")).unwrap().unwrap();
+        assert_eq!(c.toast, "\u{26a0}\u{fe0f} session gone");
+        let e = c.edit.unwrap();
+        assert_eq!(buttons(&e.3.unwrap())[0].1, "pick:w1:p2");
+        assert_eq!(receiver_of(&h), None);
+        assert!(waiting_of(&h).is_some());
+        assert!(h.backends.herdr.sends().is_empty());
     }
 }

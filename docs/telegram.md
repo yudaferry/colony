@@ -10,7 +10,7 @@ The bot lets one person list sessions, pick a default session and talk to it fro
 2. Saves the token and the connect time in `~/.colony/telegram.json` (mode 600). If the token belongs to the same bot as before, the user lock is kept; for a different bot the lock and the polling offset are reset.
 3. Runs the bot loop **in the current pane**, in the foreground (same as `colony telegram run`), until Ctrl+C or until `disconnect` clears the token. It prints `Connected as @bot - bot running here, Ctrl+C to stop` first. It opens no pane and registers no name, and it works without herdr or tmux.
 
-`colony telegram connect <token> --new-pane` is for a Claude session that must not block its own pane: it opens a pane named `telegram-bot` next to the current one and runs `colony telegram run` in it. Outside herdr and tmux it prints the command to run yourself.
+`colony telegram connect <token> --new-pane` is for an agent session that must not block its own pane: it opens a pane named `telegram-bot` next to the current one and runs `colony telegram run` in it. Outside herdr and tmux it prints the command to run yourself.
 
 The running loop records its PID and start time in `telegram.json` and clears them on a clean exit. `connect` refuses to start a second bot when a live bot process for the same token exists, and says where it runs. If the token is new while a bot is alive, that bot switches to the new token and no second one is started.
 
@@ -40,7 +40,7 @@ The bot has exactly two commands, `/list` and `/use`. Telegram command names all
 
 | Message | Action |
 |---|---|
-| `/list` | one line per session: name, kind, status, backend and pane; unregistered Claude sessions are included, kind `claude*`, with a `* not registered` line |
+| `/list` | one line per session: name, kind, status, backend and pane; unregistered agent sessions are included, kind `claude*`, `opencode*`, ..., with a `* not registered` line |
 | `/use <name>` | set the default session for plain text; `<name>` is a registered name, pane id or discovered name; unknown or ambiguous: error reply, nothing changed |
 | `/use` | reply "🎯 Choose default session:" with inline buttons (see Inline buttons) |
 | `/use off` | clear the default session |
@@ -51,7 +51,7 @@ The bot has exactly two commands, `/list` and `/use`. Telegram command names all
 
 There is no `/send`, `/last`, `/help` or `/schedule`. To reach a session, pick it with `/use` and type normally; to schedule something, say so in plain text and the session runs `colony schedule ...` itself (see [scheduler](scheduler.md)).
 
-Plain text with no default session gets "❓ no session selected, use /use <name>". If the default session's pane is gone, "⚠️ receiver <name> not found, use /use". `/use <name>` answers "🎯 default session: <name>" and `/use off` "🎯 default session cleared".
+Plain text with no default session, or whose default session is gone, is not delivered: the bot asks you to choose a session (see Gone or missing session). `/use <name>` answers "🎯 default session: <name>" and `/use off` "🎯 default session cleared".
 
 Bot answers (`/list`, errors) are sent as plain text (no Markdown parsing) with emoji: `/list` rows start with a status dot (🟢 idle, 🟡 working, 🔴 blocked, ⚪ unknown or tmux) and errors start with ⚠️. Long answers are split at Telegram's 4096-unit limit; only the first chunk quotes the original message.
 
@@ -71,6 +71,10 @@ Every reply starts with a sender header, added by colony (sessions must not add 
 • 142 tests green
 ```
 
+## Any agent
+
+Sessions are not limited to Claude Code: `/list`, `/use` buttons, plain text, swipe-replies, photos and files, scheduled messages and the busy/blocked notices work for every agent session (OpenCode, Codex, a tool from `agents.json`; see [agents](agents.md)), registered or discovered. Busy and blocked come from herdr's agent status, so they need herdr and an agent herdr knows; tmux sessions always count as idle. The `🤖 NAME` header of `colony telegram reply` is the replying session's colony name, else its discovered name, else its pane id, for every agent.
+
 ## Photos and files from the phone
 
 A message with a photo (the largest size), document, video, audio or voice note is downloaded with `getFile` and the file download URL (which contains the token and is never logged) to `~/.colony/inbox/` (directory mode 700, files mode 600). The name is `<YYYY-MM-DD_HHMMSS>_<shortid>.<ext>` in WIB; the extension comes from the Telegram file path, else the mime type (photo: `jpg`, otherwise `bin`). The Bot API lets bots download up to 20 MB: a bigger file gets "⚠️ file too big (max 20 MB)" and nothing is saved.
@@ -82,7 +86,7 @@ Message: <caption, or "(no caption)">
 Attachment: /home/you/.colony/inbox/2026-10-29_215203_k3f9qa.jpg
 ```
 
-so the Claude session can open the path with its file-read tool. The ack is "📎 sent to <name>", with the same busy/blocked rules as text. With no session selected the answer is "❓ no session selected, ..." and the downloaded file is deleted again. Same lock rules as text (locked user, private chat only).
+so the agent session can open the path with its file-read tool. The ack is "📎 sent to <name>", with the same busy/blocked rules as text. With no session available the file is kept and waits for a choice (see Gone or missing session). Same lock rules as text (locked user, private chat only).
 
 Files in the inbox older than 7 days are deleted when the bot starts and then hourly (a built-in job). Only regular files directly inside `~/.colony/inbox` are removed; symlinks are never followed.
 
@@ -91,6 +95,16 @@ Files in the inbox older than 7 days are deleted when the bot starts and then ho
 `/use` with no argument sends "🎯 Choose default session:" with one inline button per session (registered and discovered, as in `/list`). A button is the status dot plus the name (🟢 idle, 🟡 working, 🔴 blocked, ⚪ unknown); the current default has "✅ " in front. There is no off button; `/use off` typed by hand clears the default, and `/use <name>` keeps working. A tap on an old `use:off` button still clears the default.
 
 Tapping a button sends a `callback_query` (the bot asks `getUpdates` for `allowed_updates` `["message","callback_query"]`). It follows the lock rules of messages: only the locked user, only in the private chat, everyone else ignored silently, and a tap never claims the lock. The bot sets or clears the default exactly like `/use <name>` / `/use off`, answers the tap with a short toast ("🎯 bo-server-84", "🎯 default cleared") and edits the tapped message to "🎯 Default session: <name>" (or "🎯 Default session cleared") with **no keyboard**, so the buttons disappear. `callback_data` is `use:<pane id>` (or `use:#<index>` if the pane id would exceed Telegram's 64 bytes) and is resolved again against the live sessions on a tap; if the session is gone the toast is "⚠️ session gone" and the buttons stay, refreshed.
+
+## Gone or missing session
+
+When plain text (or a phone attachment) arrives and no default is set, or the default session no longer exists (pane gone), nothing is delivered. The bot keeps the message as the **one waiting message** in `telegram.json` (`waiting`: text or caption, attachment path, original Telegram message id, chat, time; mode 600, atomic locked write). A newer waiting message replaces the older one, and it expires after 1 hour; an expired attachment file stays in the inbox until the inbox cleanup removes it.
+
+If the default was set but is gone, it is cleared and the pinned bar becomes "📌 CURRENT SESSION: none". The bot answers "⚠️ <old name> is closed — choose a session:" (or "❓ no session selected — choose a session:" when none was set) with one inline button per live session, labelled like `/use` (status dot plus name, no off button). A swipe-reply to a session that is gone gets the same prompt ("⚠️ <name> is closed — choose a session:"); there the default is not cleared.
+
+Tapping a button (`callback_data` `pick:<pane id>`, or `pick:#<index>` over 64 bytes; same lock rules as other taps) sets that session as the default (the pinned bar is replaced) and delivers the waiting message to it like a normal message: new reply id, the original Telegram message is the one answered, Telegram envelope, busy/blocked notice. The buttons are removed and the bot message becomes "🎯 Default session: <name> — 📨 message sent" (the busy or blocked notice is appended or replaces "message sent"). If the waiting message expired or was replaced, only the default is set: "🎯 Default session: <name> (no waiting message)". If the session vanished, the toast is "⚠️ session gone" and the buttons are refreshed.
+
+Scheduled message jobs whose target is gone are unchanged: they keep the "⚠️" error notice.
 
 ## Pinned session bar
 
@@ -116,7 +130,7 @@ When plain text reaches a herdr session whose status is `working`, the answer is
 
 ## Receiver session
 
-`/use <name>` and `colony telegram receiver <name>` are the same setting (`receiver` in `telegram.json`); whichever was set last wins. `colony telegram receiver <name>` picks a session that gets plain-text messages; `--clear` removes it. It is optional: `/list` and `/use` work without one, use no Claude tokens and still work if the receiver is down. A Claude session can make itself the receiver when you ask it to. The receiver sees the Telegram envelope and may forward the message to another session with `--from telegram:<id>`.
+`/use <name>` and `colony telegram receiver <name>` are the same setting (`receiver` in `telegram.json`); whichever was set last wins. `colony telegram receiver <name>` picks a session that gets plain-text messages; `--clear` removes it. It is optional: `/list` and `/use` work without one, use no agent tokens and still work if the receiver is down. An agent session can make itself the receiver when you ask it to. The receiver sees the Telegram envelope and may forward the message to another session with `colony telegram forward <id> <target> "<message>"` (the same as `colony send ... --from telegram:<id>`), so that session answers the phone directly.
 
 ## Reply flow
 
@@ -134,4 +148,4 @@ Only messages that carry a reply ID are ever sent to Telegram, and nothing is se
 - The bot token is visible in `ps` and shell history while `colony telegram connect` runs.
 - A session that knows a valid reply ID can post to the chat; IDs are random, short-lived and only sent to the session that should answer.
 - A crashed bot is shown as `not running` once its PID is gone; a stale PID that was reused by a non-colony process is ignored.
-- Treat the locked chat like a remote control for your sessions: anything you type is sent into a Claude session, which may run commands.
+- Treat the locked chat like a remote control for your sessions: anything you type is sent into an agent session, which may run commands.

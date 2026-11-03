@@ -1,9 +1,7 @@
 //! `colony schedule ...`: edit `schedule.json`. Jobs run only while the bot is running.
 
-use crate::backend::detect_env;
 use crate::cli::{LimitArgs, Origin};
 use crate::ctx::Ctx;
-use crate::discover::discover;
 use crate::state::names::{NAMES_FILE, Names};
 use crate::state::pending::{PENDING_FILE, Pending};
 use crate::state::schedule::{
@@ -82,18 +80,12 @@ fn limits_of(ctx: &Ctx, tz: &str, a: &LimitArgs) -> Result<Limits> {
 /// The session that runs `colony schedule add-*`: the caller's pane, named by its registered
 /// name, else its discovered (/rename) name, else the pane id.
 fn caller_session(ctx: &Ctx) -> Option<CreatedBy> {
-    let backend = detect_env(ctx.env).ok()?;
-    let b = ctx.backends.get(backend);
-    let pane = b.current_pane().ok()?;
     let names: Names = ctx.state.read_json(NAMES_FILE).unwrap_or_default();
-    let name = names.name_of_pane(backend, &pane).map(str::to_string).or_else(|| {
-        let panes = b.list_panes().ok()?;
-        discover(ctx, backend, &panes, &names).into_iter().find(|d| d.pane_id == pane).map(|d| d.name)
-    });
+    let c = crate::discover::caller(ctx, &names)?;
     Some(CreatedBy {
-        name: name.unwrap_or_else(|| pane.clone()),
-        backend: Some(backend),
-        pane_id: Some(pane),
+        name: c.name.unwrap_or_else(|| c.pane_id.clone()),
+        backend: Some(c.backend),
+        pane_id: Some(c.pane_id),
         origin: JobOrigin::Session,
         chat_id: None,
     })
@@ -332,7 +324,7 @@ mod tests {
         // registered
         let h = Harness::herdr();
         h.backends.herdr.add_pane("w1:p1", Some(("claude", AgentState::Idle)));
-        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::claude());
         add_message(&h.ctx(), "m", "0 9 * * *", "UTC", &none(), "bo", "x").unwrap();
         let c = job_of(&h.ctx(), "m").created_by.unwrap();
         assert_eq!((c.name.as_str(), c.backend, c.pane_id.as_deref(), c.origin), ("lead", Some(BackendKind::Herdr), Some("w1:p1"), JobOrigin::Session));
@@ -352,7 +344,7 @@ mod tests {
     #[test]
     fn from_telegram_stores_the_reply_chat() {
         let h = Harness::herdr();
-        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::Claude);
+        h.add_name("lead", BackendKind::Herdr, "w1:p1", Kind::claude());
         with_pending(&h, "k3f9qa", 77);
         let l = LimitArgs { from: vec!["telegram:k3f9qa".into(), "2026-10-29 22:00".into()], ..none() };
         add_message(&h.ctx(), "m", "0 9 * * *", "UTC", &l, "bo", "x").unwrap();
