@@ -52,6 +52,12 @@ pub fn list_rows(ctx: &Ctx) -> Result<Vec<ListRow>> {
                     }
                     Some(p) => match &p.agent {
                         Some((_, s)) => state_str(*s).to_string(),
+                        // herdr reports agents: a recorded agent kind with no live
+                        // agent in the pane means the session ended; drop the name.
+                        None if backend == BackendKind::Herdr && matches!(e.kind, Kind::Agent(_)) => {
+                            stale.push((backend, e.pane_id.clone()));
+                            continue;
+                        }
                         None => DASH.to_string(),
                     },
                 },
@@ -190,6 +196,20 @@ mod tests {
         let names = h.names();
         assert!(names.get("gone").is_none());
         assert!(names.get("alive").is_some());
+    }
+
+    #[test]
+    fn herdr_agent_kind_without_live_agent_is_dropped() {
+        let h = Harness::herdr();
+        h.backends.herdr.add_pane("w1:p5", None);
+        h.add_name("ended", BackendKind::Herdr, "w1:p5", Kind::agent("opencode"));
+        h.backends.herdr.add_pane("w1:p6", None);
+        h.add_name("shell", BackendKind::Herdr, "w1:p6", Kind::Shell);
+        let out = list(&h.ctx()).unwrap();
+        assert!(!out.contains("ended"), "{out}");
+        assert!(out.contains("shell"), "{out}");
+        assert!(h.names().get("ended").is_none());
+        assert!(h.names().get("shell").is_some());
     }
 
     #[test]

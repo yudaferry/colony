@@ -71,7 +71,7 @@ colony close api                                       # close it
 
 | Command | What it does |
 |---|---|
-| `colony list` | Name, pane, backend, kind, status (herdr: idle / working / blocked), cwd. Also lists agent sessions that are not registered, marked `claude*`, `opencode*`, ... (see below) |
+| `colony list` | Name, pane, backend, kind, status (herdr: idle / working / blocked), cwd. Also lists agent sessions that are not registered, marked `claude*`, `opencode*`, ... (see below). Drops names whose pane is gone, and on herdr agent names whose pane no longer runs an agent |
 | `colony register <name> [pane-id]` | Name an existing pane (default: the current one) |
 | `colony spawn [<agent>\|<cmd>] [<name>] [--cwd DIR] [--bypass] [--model M] [--direction right\|down]` | Open a pane; an agent profile (`claude`, `opencode`, `codex`, ...) starts that agent; another command just runs; no command opens a shell |
 | `colony agents` | Agent profiles: tool, command, installed, verified, source |

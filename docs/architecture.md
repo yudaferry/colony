@@ -53,7 +53,7 @@ State lives in `~/.colony/` (created with mode 700):
 | `pending.json` | reply id -> target, Telegram chat and message to answer, created time | 600 |
 | `colony.log` | one line per send, reply, spawn, close and register, with timestamps | - |
 
-Names are stored lower-case. Entries whose pane no longer exists are dropped by `colony list`.
+Names are stored lower-case. Entries whose pane no longer exists are dropped by `colony list`. On herdr, an entry whose kind is an agent (`claude`, `opencode`, ...) is also dropped when its pane still exists but no agent runs in it any more (for example `opencode` was closed and the pane is a plain shell). `shell` and `other` entries, and all tmux entries (tmux reports no agent), are kept. A session herdr has not detected yet can be dropped once.
 
 ### Agent profiles
 

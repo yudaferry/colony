@@ -1,5 +1,10 @@
 # Release Notes
 
+## Version 1.5.1 (unreleased)
+
+- Change `colony list` and `/list` to drop herdr agent names whose pane runs no agent.
+- Fix stale `opencode` name staying in `names.json` after its agent closed.
+
 ## colony 1.5.0 — 2026-11-03 (WIB, UTC+7)
 
 ### New

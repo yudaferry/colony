@@ -40,7 +40,7 @@ The bot has exactly two commands, `/list` and `/use`. Telegram command names all
 
 | Message | Action |
 |---|---|
-| `/list` | one line per session: name, kind, status, backend and pane; unregistered agent sessions are included, kind `claude*`, `opencode*`, ..., with a `* not registered` line |
+| `/list` | one line per session: name, kind, status, backend and pane; unregistered agent sessions are included, kind `claude*`, `opencode*`, ..., with a `* not registered` line; a registered agent name whose pane no longer runs an agent is dropped (herdr) |
 | `/use <name>` | set the default session for plain text; `<name>` is a registered name, pane id or discovered name; unknown or ambiguous: error reply, nothing changed |
 | `/use` | reply "🎯 Choose default session:" with inline buttons (see Inline buttons) |
 | `/use off` | clear the default session |

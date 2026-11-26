@@ -978,7 +978,7 @@ mod tests {
     }
 
     fn session(h: &Harness, name: &str, pane: &str) {
-        h.backends.herdr.add_pane(pane, None);
+        h.backends.herdr.add_pane(pane, Some(("claude", AgentState::Idle)));
         h.add_name(name, BackendKind::Herdr, pane, Kind::claude());
     }
 
